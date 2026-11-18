@@ -26,11 +26,42 @@ MAX_ACC_DROP = 0.02
 
 
 def best_ckpt(run_dir: Path) -> Path:
+    run_dir = run_dir.resolve()
+
+    # New runs record their best checkpoint explicitly (see train.py).
+    marker = run_dir / "best.txt"
+    if marker.exists():
+        best = run_dir / marker.read_text().strip()
+        if not best.exists():
+            raise FileNotFoundError(f"best.txt points to a missing file: {best}")
+        return best
+
+    # Legacy fallback for runs trained before best.txt existed.
     cands = []
+    exact_scores = {}
     for p in run_dir.glob("model-*.ckpt"):
-        loss, ep = re.search(r"val_loss=([0-9]+\.[0-9]+)", p.name), re.search(r"epoch=(\d+)", p.name)
+        checkpoint = torch.load(p, map_location="cpu", weights_only=False)
+        callback_states = checkpoint.get("callbacks", {}).values()
+        model_checkpoint = next(
+            (
+                state
+                for state in callback_states
+                if isinstance(state, dict) and "best_model_score" in state
+            ),
+            None,
+        )
+        if model_checkpoint is not None:
+            for model_path, score in model_checkpoint.get("best_k_models", {}).items():
+                model_path = Path(model_path)
+                if model_path.resolve().parent == run_dir and model_path.exists():
+                    exact_scores[model_path] = float(score)
+            continue
+        loss = re.search(r"val_loss=([0-9]+\.[0-9]+)", p.name)
+        ep = re.search(r"epoch=(\d+)", p.name)
         if loss and ep:
             cands.append((float(loss.group(1)), -int(ep.group(1)), p))
+    if exact_scores:
+        return min(exact_scores, key=exact_scores.get)
     if not cands:
         raise FileNotFoundError(f"no model-*.ckpt in {run_dir}")
     return min(cands, key=lambda t: (t[0], t[1]))[2]

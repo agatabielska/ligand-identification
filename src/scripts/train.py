@@ -73,10 +73,20 @@ def run_training(cfg: DictConfig, data_loaders=None):
     if model_type not in TRAINING_BUILDERS:
         raise ValueError(f"Unknown model type: {model_type}")
 
+    run_name = cfg.wandb.get("run_name")
+
+    # Fail fast, before anything is created, if this run would reuse a folder.
+    if run_name:
+        planned_dir = Path(cfg.paths.model_checkpoint) / str(run_name)
+        if any(planned_dir.glob("*.ckpt")):
+            raise FileExistsError(
+                f"{planned_dir} already contains checkpoints; "
+                "use a new --run-id or delete the folder."
+            )
+
     model, (train_loader, validation_loader, test_loader) = TRAINING_BUILDERS[model_type](
         cfg, data_loaders
     )
-    run_name = cfg.wandb.get("run_name")
     logger_kwargs = {
         "project": cfg.wandb.get("project", "ligand-identification"),
         "config": OmegaConf.to_container(cfg, resolve=True),
@@ -91,6 +101,9 @@ def run_training(cfg: DictConfig, data_loaders=None):
     checkpoint_dir = Path(cfg.paths.model_checkpoint) / (
         str(run_name) if run_name else logger.experiment.name
     )
+    if any(checkpoint_dir.glob("*.ckpt")):
+        wandb_run.finish()
+        raise FileExistsError(f"{checkpoint_dir} already contains checkpoints.")
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     early_stopping = cfg.train.early_stopping
     trainer = pl.Trainer(
@@ -122,6 +135,9 @@ def run_training(cfg: DictConfig, data_loaders=None):
     )
     try:
         trainer.fit(model, train_loader, validation_loader)
+        best_path = trainer.checkpoint_callback.best_model_path
+        if best_path:
+            (checkpoint_dir / "best.txt").write_text(Path(best_path).name)
         trainer.test(ckpt_path="best", dataloaders=test_loader)
     finally:
         wandb_run.finish()

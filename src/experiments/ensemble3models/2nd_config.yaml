@@ -1,0 +1,483 @@
+wandb:
+  project: ligand-identification-ensembles
+
+seed: 42
+
+# Leave unset to use the experiment number as the stable run/checkpoint ID.
+run_id: null
+
+loss:
+  name: baseline
+  label_smoothing: 0.1
+
+ensemble:
+  name: stacked-head
+  epochs: 50
+  patience: 10
+  unfreeze_epoch: 10
+  learning_rate: 0.001
+  backbone_lr_scale: 0.1
+  weight_decay: 0.00005
+  feature_noise: 0.5
+  head_widths: []
+  head_dropout: 0.2
+  loss: ${loss}
+
+
+
+
+# Reference sets = real Optuna trials (hpo-spectral-UP.csv).
+# Models pull one in with `<<: *tNN`; keys written after it (lmax, overrides) win.
+# Put this `trials:` block ABOVE `experiments:` in config.yaml (anchors must be defined first).
+# bispec_lmax must stay <= lmax.
+trials:
+  t97: &t97   # val 0.8055
+    lmax: 9
+    bispec_lmax: 8
+    n_channels: 2
+    n_shells: 5
+    r_max: 0.8604
+    n_mix: 32
+    glob_dim: 128
+    gram: density_full
+    pow_mode: diag
+    norm: batch
+    in_bn: false
+    widths: [1024, 512]
+    head_dropout: 0.3619
+    feat_dropout: 0.03939
+    point_dropout: 0.2882
+    density_noise: 0.2443
+    glob_noise: 0.09525
+    clean_probability: 0.0159
+    label_smoothing: 0.1453
+    learning_rate: 0.0009245
+    weight_decay: 0.05837
+    warmup_frac: 0.006749
+  t128: &t128   # val 0.8044
+    lmax: 10
+    bispec_lmax: 9
+    n_channels: 2
+    n_shells: 5
+    r_max: 0.8094
+    n_mix: 32
+    glob_dim: 128
+    gram: density_full
+    pow_mode: diag
+    norm: batch
+    in_bn: false
+    widths: [1024, 512]
+    head_dropout: 0.3507
+    feat_dropout: 0.06928
+    point_dropout: 0.2517
+    density_noise: 0.2628
+    glob_noise: 0.09769
+    clean_probability: 0.03409
+    label_smoothing: 0.1486
+    learning_rate: 0.001061
+    weight_decay: 0.04702
+    warmup_frac: 0.006332
+  t119: &t119   # val 0.8043
+    lmax: 9
+    bispec_lmax: 9
+    n_channels: 2
+    n_shells: 5
+    r_max: 0.8135
+    n_mix: 32
+    glob_dim: 128
+    gram: density_full
+    pow_mode: diag
+    norm: batch
+    in_bn: false
+    widths: [1024, 512]
+    head_dropout: 0.3707
+    feat_dropout: 0.06948
+    point_dropout: 0.2221
+    density_noise: 0.2848
+    glob_noise: 0.09799
+    clean_probability: 0.03063
+    label_smoothing: 0.1347
+    learning_rate: 0.0007851
+    weight_decay: 0.07261
+    warmup_frac: 0.0004746
+  t117: &t117   # val 0.8020
+    lmax: 10
+    bispec_lmax: 10
+    n_channels: 2
+    n_shells: 5
+    r_max: 0.8689
+    n_mix: 32
+    glob_dim: 128
+    gram: density_full
+    pow_mode: diag
+    norm: batch
+    in_bn: false
+    widths: [1024, 512]
+    head_dropout: 0.3452
+    feat_dropout: 0.004326
+    point_dropout: 0.2702
+    density_noise: 0.2613
+    glob_noise: 0.09194
+    clean_probability: 0.01266
+    label_smoothing: 0.1396
+    learning_rate: 0.0006128
+    weight_decay: 0.0736
+    warmup_frac: 0.01529
+  t132: &t132   # val 0.8021
+    lmax: 8
+    bispec_lmax: 8
+    n_channels: 2
+    n_shells: 5
+    r_max: 0.8582
+    n_mix: 32
+    glob_dim: 128
+    gram: density_full
+    pow_mode: diag
+    norm: batch
+    in_bn: false
+    widths: [1024, 512]
+    head_dropout: 0.3776
+    feat_dropout: 0.04408
+    point_dropout: 0.2236
+    density_noise: 0.2835
+    glob_noise: 0.09687
+    clean_probability: 0.07218
+    label_smoothing: 0.1436
+    learning_rate: 0.0006235
+    weight_decay: 0.06238
+    warmup_frac: 0.005872
+  t26: &t26   # val 0.7976
+    lmax: 9
+    bispec_lmax: 7
+    n_channels: 2
+    n_shells: 5
+    r_max: 0.8824
+    n_mix: 32
+    glob_dim: 128
+    gram: density_full
+    pow_mode: diag
+    norm: batch
+    in_bn: false
+    widths: [256, 128]
+    head_dropout: 0.4087
+    feat_dropout: 0.1107
+    point_dropout: 0.1047
+    density_noise: 0.184
+    glob_noise: 0.06836
+    clean_probability: 0.3547
+    label_smoothing: 0.0402
+    learning_rate: 0.001875
+    weight_decay: 0.0192
+    warmup_frac: 0.01187
+  t33: &t33   # val 0.7972
+    lmax: 9
+    bispec_lmax: 6
+    n_channels: 2
+    n_shells: 4
+    r_max: 0.9099
+    n_mix: 32
+    glob_dim: 128
+    gram: density_full
+    pow_mode: diag
+    norm: batch
+    in_bn: false
+    widths: [256, 128]
+    head_dropout: 0.4525
+    feat_dropout: 0.0447
+    point_dropout: 0.1859
+    density_noise: 0.2086
+    glob_noise: 0.06969
+    clean_probability: 0.1016
+    label_smoothing: 0.03502
+    learning_rate: 0.001115
+    weight_decay: 0.03234
+    warmup_frac: 0.004382
+  t16: &t16   # val 0.7952
+    lmax: 10
+    bispec_lmax: 9
+    n_channels: 2
+    n_shells: 5
+    r_max: 0.9485
+    n_mix: 32
+    glob_dim: 128
+    gram: none
+    pow_mode: triu
+    norm: batch
+    in_bn: false
+    widths: [512, 256, 128]
+    head_dropout: 0.2729
+    feat_dropout: 0.09602
+    point_dropout: 0.138
+    density_noise: 0.07887
+    glob_noise: 0.03953
+    clean_probability: 0.2205
+    label_smoothing: 0.1414
+    learning_rate: 0.001837
+    weight_decay: 0.009686
+    warmup_frac: 0.05513
+  t23: &t23   # val 0.7945
+    lmax: 8
+    bispec_lmax: 7
+    n_channels: 2
+    n_shells: 5
+    r_max: 1.227
+    n_mix: 32
+    glob_dim: 128
+    gram: density_full
+    pow_mode: none
+    norm: batch
+    in_bn: false
+    widths: [512, 256, 128]
+    head_dropout: 0.2823
+    feat_dropout: 0.09698
+    point_dropout: 0.08633
+    density_noise: 0.08572
+    glob_noise: 0.008495
+    clean_probability: 0.327
+    label_smoothing: 0.09248
+    learning_rate: 0.00102
+    weight_decay: 0.04244
+    warmup_frac: 0.03494
+  t52: &t52   # val 0.7974
+    lmax: 8
+    bispec_lmax: 7
+    n_channels: 2
+    n_shells: 3
+    r_max: 0.8609
+    n_mix: 32
+    glob_dim: 128
+    gram: density_full
+    pow_mode: diag
+    norm: batch
+    in_bn: false
+    widths: [256, 128]
+    head_dropout: 0.2883
+    feat_dropout: 0.009948
+    point_dropout: 0.2232
+    density_noise: 0.2417
+    glob_noise: 0.08584
+    clean_probability: 0.1347
+    label_smoothing: 0.1484
+    learning_rate: 0.001836
+    weight_decay: 0.038
+    warmup_frac: 0.01323
+  t48: &t48   # val 0.7962
+    lmax: 8
+    bispec_lmax: 7
+    n_channels: 2
+    n_shells: 4
+    r_max: 0.8519
+    n_mix: 32
+    glob_dim: 128
+    gram: density_full
+    pow_mode: diag
+    norm: batch
+    in_bn: false
+    widths: [256, 128]
+    head_dropout: 0.3892
+    feat_dropout: 0.02792
+    point_dropout: 0.2029
+    density_noise: 0.2105
+    glob_noise: 0.07546
+    clean_probability: 0.05551
+    label_smoothing: 0.02454
+    learning_rate: 0.00103
+    weight_decay: 0.09396
+    warmup_frac: 0.0364
+  t73: &t73   # val 0.7964
+    lmax: 8
+    bispec_lmax: 8
+    n_channels: 2
+    n_shells: 3
+    r_max: 0.8114
+    n_mix: 32
+    glob_dim: 128
+    gram: density_full
+    pow_mode: diag
+    norm: batch
+    in_bn: false
+    widths: [256, 128]
+    head_dropout: 0.3396
+    feat_dropout: 0.007605
+    point_dropout: 0.2301
+    density_noise: 0.1852
+    glob_noise: 0.09119
+    clean_probability: 0.04678
+    label_smoothing: 0.1386
+    learning_rate: 0.001246
+    weight_decay: 0.05448
+    warmup_frac: 0.008165
+
+# ---- paste below under `experiments:` (keep experiment1-7) ----
+experiments:
+  # A) top-3 by validation score (t97, t128, t119)
+  experiment8:
+    wandb:
+      experiment: experiment8
+    models:
+      - name: model1
+        <<: *t97
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        <<: *t128
+        lmax: 10
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        <<: *t119
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # A) angular resolution: lmax 8 / 9 / 10 (bispec_lmax 8 / 8 / 10)
+  experiment9:
+    wandb:
+      experiment: experiment9
+    models:
+      - name: model1
+        <<: *t132
+        lmax: 8
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        <<: *t97
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        <<: *t117
+        lmax: 10
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # A) training regime: wide head + low lr (t97) vs small head + high lr + low smoothing (t26, t33)
+  experiment10:
+    wandb:
+      experiment: experiment10
+    models:
+      - name: model1
+        <<: *t97
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        <<: *t26
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        <<: *t33
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # A) representation: density_full+diag (t97) vs gram none+triu (t16) vs pow none + big r_max (t23)
+  experiment11:
+    wandb:
+      experiment: experiment11
+    models:
+      - name: model1
+        <<: *t97
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        <<: *t16
+        lmax: 10
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        <<: *t23
+        lmax: 8
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # A) best of each family (t97, t26, t16)
+  experiment12:
+    wandb:
+      experiment: experiment12
+    models:
+      - name: model1
+        <<: *t97
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        <<: *t26
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        <<: *t16
+        lmax: 10
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # B) multi-resolution: coarse data -> low lmax, few shells, less point dropout
+  experiment13:
+    wandb:
+      experiment: experiment13
+    models:
+      - name: model1
+        <<: *t73
+        lmax: 6
+        bispec_lmax: 6
+        point_dropout: 0.1
+        density_noise: 0.12
+        data_path: /home/abielska/ligand-identification/data/unthresholded_500_transform_probabilistic
+      - name: model2
+        <<: *t48
+        lmax: 8
+        point_dropout: 0.15
+        data_path: /home/abielska/ligand-identification/data/unthresholded_1000_transform_probabilistic
+      - name: model3
+        <<: *t97
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # B) experiment5 (lmax 6/6/9, full data) with Optuna hyperparameters
+  experiment14:
+    wandb:
+      experiment: experiment14
+    models:
+      - name: model1
+        <<: *t97
+        lmax: 6
+        bispec_lmax: 6
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        <<: *t26
+        lmax: 6
+        bispec_lmax: 6
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        <<: *t97
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # B) radial granularity: n_shells 3 / 4 / 5 on the full dataset
+  experiment15:
+    wandb:
+      experiment: experiment15
+    models:
+      - name: model1
+        <<: *t52
+        lmax: 8
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        <<: *t48
+        lmax: 8
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        <<: *t97
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # B) dataset granularity only: t97 everywhere, dropout/noise rescaled
+  experiment16:
+    wandb:
+      experiment: experiment16
+    models:
+      - name: model1
+        <<: *t97
+        lmax: 9
+        point_dropout: 0.12
+        density_noise: 0.15
+        data_path: /home/abielska/ligand-identification/data/unthresholded_500_transform_probabilistic
+      - name: model2
+        <<: *t97
+        lmax: 9
+        point_dropout: 0.2
+        density_noise: 0.2
+        data_path: /home/abielska/ligand-identification/data/unthresholded_1000_transform_probabilistic
+      - name: model3
+        <<: *t97
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic

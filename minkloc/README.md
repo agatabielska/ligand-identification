@@ -314,7 +314,8 @@ the available split).
 
 Each run records training batch loss (`train/batch_loss`) plus complete training and
 validation/test epoch metrics: loss, accuracy, top-5/top-10/top-20 accuracy,
-macro and micro recall, micro precision, micro F1, and mean rank. It also
+macro and micro recall, micro precision, micro F1, mean rank, and multiclass
+Brier score. It also
 records the learning rate, model/optimizer/dataset metadata, and a W&B model
 artifact.
 HPO training and validation metrics are logged once per epoch for every trial,
@@ -323,7 +324,9 @@ while final test metrics are logged after refitting.
 The shared [`logger_wandb.py`](src/logger_wandb.py) module calculates mean rank
 from the true-label position in the descending logit ranking. It is logged in
 W&B history and summary for `train/mean_rank`, `validation/mean_rank`, and
-`test/mean_rank` wherever those phases are evaluated.
+`test/mean_rank` wherever those phases are evaluated. Brier score is logged
+under the corresponding `train/brier_score`, `validation/brier_score`, or
+`test/brier_score` key.
 
 To rerun only the test evaluation for a final W&B checkpoint from inside the
 GPU container:
@@ -408,4 +411,11 @@ To rerun only one stage:
 ```bash
 python scripts/tune_and_train_sparse.py --stage tune
 python scripts/tune_and_train_sparse.py --stage final
+python scripts/tune_and_train_sparse.py --stage evaluate
 ```
+
+`evaluate` loads the existing `final.pt` checkpoint and matching
+`best_hyperparameters.json` entry for every dataset, then evaluates only the
+test split. It does not retrain or upload model artifacts. The resulting W&B
+test runs include mean rank and Brier score; failures are appended to
+`logs/hpo/errors.log`.

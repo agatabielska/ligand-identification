@@ -1,6 +1,8 @@
 wandb:
   project: ligand-identification-ensembles
 
+seed: 42
+
 # Leave unset to use the experiment number as the stable run/checkpoint ID.
 run_id: null
 
@@ -17,6 +19,8 @@ ensemble:
   backbone_lr_scale: 0.1
   weight_decay: 0.00005
   feature_noise: 0.5
+  head_widths: []
+  head_dropout: 0.2
   loss: ${loss}
 
 experiments:
@@ -26,13 +30,13 @@ experiments:
       experiment: experiment1
     models:
       - name: model1
-        lmax: 6
+        # lmax: 9
         data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
       - name: model2
-        lmax: 6
+        # lmax: 9
         data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
       - name: model3
-        lmax: 6
+        # lmax: 9
         data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
 
   # different lmax, different datasets
@@ -44,10 +48,10 @@ experiments:
         lmax: 4
         data_path: /home/abielska/ligand-identification/data/unthresholded_500_transform_probabilistic
       - name: model2
-        lmax: 4
+        lmax: 6
         data_path: /home/abielska/ligand-identification/data/unthresholded_1000_transform_probabilistic
       - name: model3
-        lmax: 6
+        lmax: 9
         data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
 
   #different datasets only
@@ -56,13 +60,13 @@ experiments:
       experiment: experiment3
     models:
       - name: model1
-        lmax: 6
+        # lmax: 6
         data_path: /home/abielska/ligand-identification/data/unthresholded_500_transform_probabilistic
       - name: model2
-        lmax: 6
+        # lmax: 6
         data_path: /home/abielska/ligand-identification/data/unthresholded_1000_transform_probabilistic
       - name: model3
-        lmax: 6
+        # lmax: 6
         data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
 
   #different lmax only
@@ -74,8 +78,977 @@ experiments:
         lmax: 4
         data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
       - name: model2
-        lmax: 4
-        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
-      - name: model3
         lmax: 6
         data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+
+  experiment5:
+      wandb:
+        experiment: experiment5
+      models:
+        - name: model1
+          lmax: 6
+          data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+        - name: model2
+          lmax: 6
+          data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+        - name: model3
+          lmax: 9
+          data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+
+  experiment6:
+    wandb:
+      experiment: experiment6
+    models:
+      - name: model1
+        lmax: 6
+        data_path: /home/abielska/ligand-identification/data/unthresholded_500_transform_probabilistic
+      - name: model2
+        lmax: 6
+        data_path: /home/abielska/ligand-identification/data/unthresholded_1000_transform_probabilistic
+      - name: model3
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+
+  experiment7:
+    wandb:
+      experiment: experiment7
+    models:
+      - name: model1
+        lmax: 6
+        data_path: /home/abielska/ligand-identification/data/unthresholded_500_transform_probabilistic
+      - name: model2
+        lmax: 6
+        data_path: /home/abielska/ligand-identification/data/unthresholded_1000_transform_probabilistic
+      - name: model3
+        lmax: 9
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+    #bigger points from kuba's experiments
+    #change batchsize
+    # experiment7:
+    #   wandb:
+    #     experiment: experiment7
+    #   models:
+    #     - name: model1
+    #       lmax: 6
+    #       data_path: /home/kradziejewski/ligand-identification/data/unthresholded_transform_probabilistic_4000pts
+    #     - name: model2
+    #       lmax: 6
+    #       data_path: /home/kradziejewski/ligand-identification/data/unthresholded_transform_probabilistic_10000pts
+    #     - name: model3
+    #       lmax: 9
+    #       data_path: /home/kradziejewski/ligand-identification/data/unthresholded_transform_probabilistic_25000pts
+
+  # ===========================================================================
+  # PART 1: MODELS TAKEN STRAIGHT FROM OPTUNA RESULTS (experiment8 - experiment14)
+  # ===========================================================================
+
+  # Optuna Top-3 Diverse Configurations: Trial 97 (#1, val=0.8055), Trial 128 (#2, val=0.8044), Trial 92 (#5, val=0.8028)
+  experiment8:
+    wandb:
+      experiment: experiment8
+    models:
+      - name: model1
+        # Optuna Trial 97 (Rank 1: lmax=9, bispec_lmax=8, n_shells=5)
+        lmax: 9
+        bispec_lmax: 8
+        r_max: 0.8604
+        n_shells: 5
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0159
+        density_noise: 0.2443
+        point_dropout: 0.2882
+        feat_dropout: 0.0394
+        learning_rate: 0.000925
+        warmup_frac: 0.0067
+        label_smoothing: 0.1453
+        weight_decay: 0.0584
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        # Optuna Trial 128 (Rank 2: lmax=10, bispec_lmax=9, tighter r_max=0.8094)
+        lmax: 10
+        bispec_lmax: 9
+        r_max: 0.8094
+        n_shells: 5
+        head_dropout: 0.3507
+        glob_noise: 0.0977
+        clean_probability: 0.0341
+        density_noise: 0.2628
+        point_dropout: 0.2517
+        feat_dropout: 0.0693
+        learning_rate: 0.001061
+        warmup_frac: 0.0063
+        label_smoothing: 0.1486
+        weight_decay: 0.0470
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        # Optuna Trial 92 (Rank 5: lmax=9, bispec_lmax=8, fewer shells n_shells=4, wider r_max=0.9108)
+        lmax: 9
+        bispec_lmax: 8
+        r_max: 0.9108
+        n_shells: 4
+        head_dropout: 0.3724
+        glob_noise: 0.0978
+        clean_probability: 0.0526
+        density_noise: 0.2410
+        point_dropout: 0.2678
+        feat_dropout: 0.0039
+        learning_rate: 0.000714
+        warmup_frac: 0.0016
+        label_smoothing: 0.1301
+        weight_decay: 0.0406
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # Optuna Angular Bandwidth Spectrum: Best trials for (lmax=8, bispec=8), (lmax=9, bispec=8), and (lmax=10, bispec=10)
+  experiment9:
+    wandb:
+      experiment: experiment9
+    models:
+      - name: model1
+        # Optuna Trial 132 (Best lmax=8, val=0.8021)
+        lmax: 8
+        bispec_lmax: 8
+        r_max: 0.8582
+        n_shells: 5
+        head_dropout: 0.3777
+        glob_noise: 0.0969
+        clean_probability: 0.0722
+        density_noise: 0.2835
+        point_dropout: 0.2236
+        feat_dropout: 0.0441
+        learning_rate: 0.000624
+        warmup_frac: 0.0059
+        label_smoothing: 0.1436
+        weight_decay: 0.0624
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        # Optuna Trial 97 (Best lmax=9, val=0.8055)
+        lmax: 9
+        bispec_lmax: 8
+        r_max: 0.8604
+        n_shells: 5
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0159
+        density_noise: 0.2443
+        point_dropout: 0.2882
+        feat_dropout: 0.0394
+        learning_rate: 0.000925
+        warmup_frac: 0.0067
+        label_smoothing: 0.1453
+        weight_decay: 0.0584
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        # Optuna Trial 117 (Best bispec_lmax=10 & lmax=10, val=0.8020)
+        lmax: 10
+        bispec_lmax: 10
+        r_max: 0.8689
+        n_shells: 5
+        head_dropout: 0.3452
+        glob_noise: 0.0919
+        clean_probability: 0.0127
+        density_noise: 0.2613
+        point_dropout: 0.2702
+        feat_dropout: 0.0043
+        learning_rate: 0.000613
+        warmup_frac: 0.0153
+        label_smoothing: 0.1396
+        weight_decay: 0.0736
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # Optuna Top Importance Features Diversity: Varying head_dropout, glob_noise, clean_probability, and density_noise
+  experiment10:
+    wandb:
+      experiment: experiment10
+    models:
+      - name: model1
+        # Optuna Trial 97 (Heavy noise / low clean_probability=0.0159, val=0.8055)
+        lmax: 9
+        bispec_lmax: 8
+        r_max: 0.8604
+        n_shells: 5
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0159
+        density_noise: 0.2443
+        point_dropout: 0.2882
+        feat_dropout: 0.0394
+        learning_rate: 0.000925
+        warmup_frac: 0.0067
+        label_smoothing: 0.1453
+        weight_decay: 0.0584
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        # Optuna Trial 52 (Moderate clean_probability=0.1347, lower head_dropout=0.2883, val=0.7974)
+        lmax: 8
+        bispec_lmax: 7
+        r_max: 0.8609
+        n_shells: 3
+        head_dropout: 0.2883
+        glob_noise: 0.0858
+        clean_probability: 0.1347
+        density_noise: 0.2417
+        point_dropout: 0.2232
+        feat_dropout: 0.0099
+        learning_rate: 0.001836
+        warmup_frac: 0.0132
+        label_smoothing: 0.1484
+        weight_decay: 0.0380
+        widths: [256, 128]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        # Optuna Trial 26 (High clean_probability=0.3547, high head_dropout=0.4087, lower glob_noise=0.0684, val=0.7976)
+        lmax: 9
+        bispec_lmax: 7
+        r_max: 0.8824
+        n_shells: 5
+        head_dropout: 0.4087
+        glob_noise: 0.0684
+        clean_probability: 0.3547
+        density_noise: 0.1840
+        point_dropout: 0.1047
+        feat_dropout: 0.1107
+        learning_rate: 0.001875
+        warmup_frac: 0.0119
+        label_smoothing: 0.0402
+        weight_decay: 0.0192
+        widths: [256, 128]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # Optuna Radial Shell Granularity: Best Trial for n_shells=3 (Trial 52), n_shells=4 (Trial 92), n_shells=5 (Trial 97)
+  experiment11:
+    wandb:
+      experiment: experiment11
+    models:
+      - name: model1
+        # Optuna Trial 52 (Best n_shells=3, lmax=8, val=0.7974)
+        lmax: 8
+        bispec_lmax: 7
+        r_max: 0.8609
+        n_shells: 3
+        head_dropout: 0.2883
+        glob_noise: 0.0858
+        clean_probability: 0.1347
+        density_noise: 0.2417
+        point_dropout: 0.2232
+        feat_dropout: 0.0099
+        learning_rate: 0.001836
+        warmup_frac: 0.0132
+        label_smoothing: 0.1484
+        weight_decay: 0.0380
+        widths: [256, 128]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        # Optuna Trial 92 (Best n_shells=4, lmax=9, val=0.8028)
+        lmax: 9
+        bispec_lmax: 8
+        r_max: 0.9108
+        n_shells: 4
+        head_dropout: 0.3724
+        glob_noise: 0.0978
+        clean_probability: 0.0526
+        density_noise: 0.2410
+        point_dropout: 0.2678
+        feat_dropout: 0.0039
+        learning_rate: 0.000714
+        warmup_frac: 0.0016
+        label_smoothing: 0.1301
+        weight_decay: 0.0406
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        # Optuna Trial 97 (Best n_shells=5, lmax=9, val=0.8055)
+        lmax: 9
+        bispec_lmax: 8
+        r_max: 0.8604
+        n_shells: 5
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0159
+        density_noise: 0.2443
+        point_dropout: 0.2882
+        feat_dropout: 0.0394
+        learning_rate: 0.000925
+        warmup_frac: 0.0067
+        label_smoothing: 0.1453
+        weight_decay: 0.0584
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # Optuna Receptive Field Radius (r_max) Diversity: Tight (0.809), Medium (0.903), Wide (1.227)
+  experiment12:
+    wandb:
+      experiment: experiment12
+    models:
+      - name: model1
+        # Optuna Trial 128 (Tight local radius r_max=0.8094, val=0.8044)
+        lmax: 10
+        bispec_lmax: 9
+        r_max: 0.8094
+        n_shells: 5
+        head_dropout: 0.3507
+        glob_noise: 0.0977
+        clean_probability: 0.0341
+        density_noise: 0.2628
+        point_dropout: 0.2517
+        feat_dropout: 0.0693
+        learning_rate: 0.001061
+        warmup_frac: 0.0063
+        label_smoothing: 0.1486
+        weight_decay: 0.0470
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        # Optuna Trial 110 (Medium radius r_max=0.9033, val=0.8034)
+        lmax: 10
+        bispec_lmax: 9
+        r_max: 0.9033
+        n_shells: 5
+        head_dropout: 0.3560
+        glob_noise: 0.0858
+        clean_probability: 0.0482
+        density_noise: 0.2953
+        point_dropout: 0.2993
+        feat_dropout: 0.1017
+        learning_rate: 0.000773
+        warmup_frac: 0.0077
+        label_smoothing: 0.1312
+        weight_decay: 0.0434
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        # Optuna Trial 23 (Wide neighborhood radius r_max=1.2268, val=0.7945)
+        lmax: 8
+        bispec_lmax: 7
+        r_max: 1.2268
+        n_shells: 5
+        head_dropout: 0.2823
+        glob_noise: 0.0085
+        clean_probability: 0.3270
+        density_noise: 0.0857
+        point_dropout: 0.0863
+        feat_dropout: 0.0970
+        learning_rate: 0.001020
+        warmup_frac: 0.0349
+        label_smoothing: 0.0925
+        weight_decay: 0.0424
+        widths: [512, 256, 128]
+        gram: density_full
+        pow_mode: none
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # Optuna Architecture & Spectral Representation Diversity: Varying widths, gram matrix, and pow_mode
+  experiment13:
+    wandb:
+      experiment: experiment13
+    models:
+      - name: model1
+        # Optuna Trial 97 (Wide 2-layer [1024, 512], gram=density_full, pow_mode=diag, val=0.8055)
+        lmax: 9
+        bispec_lmax: 8
+        r_max: 0.8604
+        n_shells: 5
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0159
+        density_noise: 0.2443
+        point_dropout: 0.2882
+        feat_dropout: 0.0394
+        learning_rate: 0.000925
+        warmup_frac: 0.0067
+        label_smoothing: 0.1453
+        weight_decay: 0.0584
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        # Optuna Trial 26 (Compact 2-layer [256, 128], gram=density_full, pow_mode=diag, val=0.7976)
+        lmax: 9
+        bispec_lmax: 7
+        r_max: 0.8824
+        n_shells: 5
+        head_dropout: 0.4087
+        glob_noise: 0.0684
+        clean_probability: 0.3547
+        density_noise: 0.1840
+        point_dropout: 0.1047
+        feat_dropout: 0.1107
+        learning_rate: 0.001875
+        warmup_frac: 0.0119
+        label_smoothing: 0.0402
+        weight_decay: 0.0192
+        widths: [256, 128]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        # Optuna Trial 16 (Deep 3-layer [512, 256, 128], gram=none, pow_mode=triu, val=0.7952)
+        lmax: 10
+        bispec_lmax: 9
+        r_max: 0.9485
+        n_shells: 5
+        head_dropout: 0.2729
+        glob_noise: 0.0395
+        clean_probability: 0.2205
+        density_noise: 0.0789
+        point_dropout: 0.1380
+        feat_dropout: 0.0960
+        learning_rate: 0.001837
+        warmup_frac: 0.0551
+        label_smoothing: 0.1414
+        weight_decay: 0.0097
+        widths: [512, 256, 128]
+        gram: none
+        pow_mode: triu
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # Optuna Optimization Dynamics Diversity (>0.801 cluster): Contrasting warmup_frac, learning_rate, and head_dropout
+  experiment14:
+    wandb:
+      experiment: experiment14
+    models:
+      - name: model1
+        # Optuna Trial 120 (Low lr=0.000472, high warmup_frac=0.0145, lower head_dropout=0.3169, val=0.8014)
+        lmax: 10
+        bispec_lmax: 10
+        r_max: 0.9013
+        n_shells: 5
+        head_dropout: 0.3169
+        glob_noise: 0.0918
+        clean_probability: 0.0337
+        density_noise: 0.2264
+        point_dropout: 0.2684
+        feat_dropout: 0.0001
+        learning_rate: 0.000472
+        warmup_frac: 0.0145
+        label_smoothing: 0.1344
+        weight_decay: 0.0617
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        # Optuna Trial 104 (Near-zero warmup_frac=0.0001, medium lr=0.00078, high head_dropout=0.3785, val=0.8022)
+        lmax: 10
+        bispec_lmax: 8
+        r_max: 0.8327
+        n_shells: 5
+        head_dropout: 0.3785
+        glob_noise: 0.0984
+        clean_probability: 0.0163
+        density_noise: 0.2625
+        point_dropout: 0.2598
+        feat_dropout: 0.0469
+        learning_rate: 0.000780
+        warmup_frac: 0.0001
+        label_smoothing: 0.1497
+        weight_decay: 0.0608
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        # Optuna Trial 128 (Higher lr=0.001061, medium warmup_frac=0.0063, balanced head_dropout=0.3507, val=0.8044)
+        lmax: 10
+        bispec_lmax: 9
+        r_max: 0.8094
+        n_shells: 5
+        head_dropout: 0.3507
+        glob_noise: 0.0977
+        clean_probability: 0.0341
+        density_noise: 0.2628
+        point_dropout: 0.2517
+        feat_dropout: 0.0693
+        learning_rate: 0.001061
+        warmup_frac: 0.0063
+        label_smoothing: 0.1486
+        weight_decay: 0.0470
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # ===========================================================================
+  # PART 2: OPTUNA-GUIDED GRANULARITY INTUITION (experiment15 - experiment21)
+  # ===========================================================================
+
+  # Proven 6-6-9 lmax pattern across 500/1000/full datasets, boosted with Optuna's best hyperparameters (Trial 97 sweet-spot)
+  experiment15:
+    wandb:
+      experiment: experiment15
+    models:
+      - name: model1
+        lmax: 6
+        bispec_lmax: 6
+        r_max: 0.8604
+        n_shells: 5
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0159
+        density_noise: 0.2443
+        point_dropout: 0.2882
+        learning_rate: 0.000925
+        warmup_frac: 0.0067
+        label_smoothing: 0.1453
+        weight_decay: 0.0584
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_500_transform_probabilistic
+      - name: model2
+        lmax: 6
+        bispec_lmax: 6
+        r_max: 0.8604
+        n_shells: 5
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0159
+        density_noise: 0.2443
+        point_dropout: 0.2882
+        learning_rate: 0.000925
+        warmup_frac: 0.0067
+        label_smoothing: 0.1453
+        weight_decay: 0.0584
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_1000_transform_probabilistic
+      - name: model3
+        lmax: 9
+        bispec_lmax: 8
+        r_max: 0.8604
+        n_shells: 5
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0159
+        density_noise: 0.2443
+        point_dropout: 0.2882
+        learning_rate: 0.000925
+        warmup_frac: 0.0067
+        label_smoothing: 0.1453
+        weight_decay: 0.0584
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # Optuna High-Angular Hierarchy (lmax 8 -> 9 -> 10) matched with Dataset Granularity (500 -> 1000 -> Full)
+  experiment16:
+    wandb:
+      experiment: experiment16
+    models:
+      - name: model1
+        # Trial 132 (Best lmax=8) on 500 dataset
+        lmax: 8
+        bispec_lmax: 8
+        r_max: 0.8582
+        n_shells: 5
+        head_dropout: 0.3777
+        glob_noise: 0.0969
+        clean_probability: 0.0722
+        density_noise: 0.2835
+        point_dropout: 0.2236
+        learning_rate: 0.000624
+        warmup_frac: 0.0059
+        label_smoothing: 0.1436
+        weight_decay: 0.0624
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_500_transform_probabilistic
+      - name: model2
+        # Trial 97 (Best lmax=9) on 1000 dataset
+        lmax: 9
+        bispec_lmax: 8
+        r_max: 0.8604
+        n_shells: 5
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0159
+        density_noise: 0.2443
+        point_dropout: 0.2882
+        learning_rate: 0.000925
+        warmup_frac: 0.0067
+        label_smoothing: 0.1453
+        weight_decay: 0.0584
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_1000_transform_probabilistic
+      - name: model3
+        # Trial 128 (Best lmax=10) on Full dataset
+        lmax: 10
+        bispec_lmax: 9
+        r_max: 0.8094
+        n_shells: 5
+        head_dropout: 0.3507
+        glob_noise: 0.0977
+        clean_probability: 0.0341
+        density_noise: 0.2628
+        point_dropout: 0.2517
+        learning_rate: 0.001061
+        warmup_frac: 0.0063
+        label_smoothing: 0.1486
+        weight_decay: 0.0470
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # Multi-Scale 3D Spatial Pyramid (Macro / Meso / Micro Granularity across r_max, n_shells, lmax, and datasets)
+  experiment17:
+    wandb:
+      experiment: experiment17
+    models:
+      - name: model1
+        # Macro-scale: Coarse dataset (500), wide radius (1.20), few shells (3), lower angular frequency (lmax=6)
+        lmax: 6
+        bispec_lmax: 6
+        r_max: 1.2000
+        n_shells: 3
+        head_dropout: 0.3200
+        glob_noise: 0.0850
+        clean_probability: 0.1000
+        density_noise: 0.2000
+        point_dropout: 0.1800
+        learning_rate: 0.000900
+        warmup_frac: 0.0080
+        label_smoothing: 0.1350
+        weight_decay: 0.0500
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_500_transform_probabilistic
+      - name: model2
+        # Meso-scale: Medium dataset (1000), medium radius (0.92), 4 shells, medium-high frequency (lmax=8)
+        lmax: 8
+        bispec_lmax: 8
+        r_max: 0.9200
+        n_shells: 4
+        head_dropout: 0.3600
+        glob_noise: 0.0950
+        clean_probability: 0.0400
+        density_noise: 0.2500
+        point_dropout: 0.2500
+        learning_rate: 0.000800
+        warmup_frac: 0.0060
+        label_smoothing: 0.1400
+        weight_decay: 0.0550
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_1000_transform_probabilistic
+      - name: model3
+        # Micro-scale: Full dataset, tight local core radius (0.81), 5 shells, ultra-fine angular frequency (lmax=10)
+        lmax: 10
+        bispec_lmax: 9
+        r_max: 0.8100
+        n_shells: 5
+        head_dropout: 0.3700
+        glob_noise: 0.0980
+        clean_probability: 0.0200
+        density_noise: 0.2700
+        point_dropout: 0.2800
+        learning_rate: 0.000800
+        warmup_frac: 0.0060
+        label_smoothing: 0.1450
+        weight_decay: 0.0600
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # Inverse Granularity / Complementary Trade-off: High angular frequency on sparse data vs Low angular frequency on dense data
+  experiment18:
+    wandb:
+      experiment: experiment18
+    models:
+      - name: model1
+        # Sparse data (500) + sharp local angular basis (lmax=10, tight r_max=0.81, n_shells=5)
+        lmax: 10
+        bispec_lmax: 9
+        r_max: 0.8100
+        n_shells: 5
+        head_dropout: 0.3507
+        glob_noise: 0.0977
+        clean_probability: 0.0341
+        density_noise: 0.2628
+        point_dropout: 0.2000
+        learning_rate: 0.000900
+        warmup_frac: 0.0063
+        label_smoothing: 0.1450
+        weight_decay: 0.0500
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_500_transform_probabilistic
+      - name: model2
+        # Medium data (1000) + balanced basis (lmax=8, r_max=0.90, n_shells=4)
+        lmax: 8
+        bispec_lmax: 8
+        r_max: 0.9000
+        n_shells: 4
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0300
+        density_noise: 0.2500
+        point_dropout: 0.2500
+        learning_rate: 0.000800
+        warmup_frac: 0.0060
+        label_smoothing: 0.1400
+        weight_decay: 0.0550
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_1000_transform_probabilistic
+      - name: model3
+        # Full dense data + smooth macro basis (lmax=6, wide r_max=1.15, n_shells=3, higher point_dropout=0.29)
+        lmax: 6
+        bispec_lmax: 6
+        r_max: 1.1500
+        n_shells: 3
+        head_dropout: 0.3700
+        glob_noise: 0.0950
+        clean_probability: 0.0200
+        density_noise: 0.2700
+        point_dropout: 0.2900
+        learning_rate: 0.000800
+        warmup_frac: 0.0060
+        label_smoothing: 0.1450
+        weight_decay: 0.0600
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # Signal-to-Noise Granularity on Proven 6-6-9 (Same dataset, models specialize in Clean vs Moderate vs Heavy Noise)
+  experiment19:
+    wandb:
+      experiment: experiment19
+    models:
+      - name: model1
+        # Clean/Sharp Density Specialist (lmax=6, high clean_probability=0.35, low noise & point dropout)
+        lmax: 6
+        bispec_lmax: 6
+        r_max: 0.8800
+        n_shells: 5
+        head_dropout: 0.3200
+        glob_noise: 0.0400
+        clean_probability: 0.3500
+        density_noise: 0.0800
+        point_dropout: 0.0800
+        learning_rate: 0.000900
+        warmup_frac: 0.0100
+        label_smoothing: 0.1000
+        weight_decay: 0.0400
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        # Moderate Noise Specialist (lmax=6, medium clean_probability=0.12, medium noise & point dropout)
+        lmax: 6
+        bispec_lmax: 6
+        r_max: 0.8600
+        n_shells: 5
+        head_dropout: 0.3500
+        glob_noise: 0.0750
+        clean_probability: 0.1200
+        density_noise: 0.1800
+        point_dropout: 0.1800
+        learning_rate: 0.000850
+        warmup_frac: 0.0070
+        label_smoothing: 0.1300
+        weight_decay: 0.0500
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        # Extreme Corruptions Specialist (lmax=9, Trial 97/110 noise profile: clean_probability=0.015, high dropout/noise)
+        lmax: 9
+        bispec_lmax: 8
+        r_max: 0.8604
+        n_shells: 5
+        head_dropout: 0.3750
+        glob_noise: 0.0980
+        clean_probability: 0.0150
+        density_noise: 0.2900
+        point_dropout: 0.2900
+        learning_rate: 0.000800
+        warmup_frac: 0.0050
+        label_smoothing: 0.1450
+        weight_decay: 0.0600
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # Radial Multi-Scale Microscope on Same Dataset (6-6-9 lmax paired with Inner-Core, Mid-Shell, and Outer-Context radii)
+  experiment20:
+    wandb:
+      experiment: experiment20
+    models:
+      - name: model1
+        # Inner-Core Microscope: tight r_max=0.78, dense 6 radial shells, lmax=6
+        lmax: 6
+        bispec_lmax: 6
+        r_max: 0.7800
+        n_shells: 6
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0200
+        density_noise: 0.2500
+        point_dropout: 0.2600
+        learning_rate: 0.000850
+        warmup_frac: 0.0067
+        label_smoothing: 0.1450
+        weight_decay: 0.0580
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model2
+        # Mid-Scale Envelope: medium r_max=0.92, 4 radial shells, lmax=6
+        lmax: 6
+        bispec_lmax: 6
+        r_max: 0.9200
+        n_shells: 4
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0200
+        density_noise: 0.2500
+        point_dropout: 0.2600
+        learning_rate: 0.000850
+        warmup_frac: 0.0067
+        label_smoothing: 0.1450
+        weight_decay: 0.0580
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+      - name: model3
+        # Wide Context + High Angular Detail: wide r_max=1.18, 5 radial shells, lmax=9
+        lmax: 9
+        bispec_lmax: 8
+        r_max: 1.1800
+        n_shells: 5
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0200
+        density_noise: 0.2500
+        point_dropout: 0.2882
+        learning_rate: 0.000850
+        warmup_frac: 0.0067
+        label_smoothing: 0.1450
+        weight_decay: 0.0580
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+  # Multi-Resolution Point Clouds (4000 / 10000 / 25000 pts) with Optuna-Scaled Receptive Fields and Point Dropout
+  experiment21:
+    wandb:
+      experiment: experiment21
+    models:
+      - name: model1
+        # 4000 pts: lower point_dropout (0.15), wider shells (n_shells=4, r_max=0.95), lmax=6
+        lmax: 6
+        bispec_lmax: 6
+        r_max: 0.9500
+        n_shells: 4
+        head_dropout: 0.3500
+        glob_noise: 0.0900
+        clean_probability: 0.0500
+        density_noise: 0.2200
+        point_dropout: 0.1500
+        learning_rate: 0.000850
+        warmup_frac: 0.0067
+        label_smoothing: 0.1400
+        weight_decay: 0.0550
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/kradziejewski/ligand-identification/data/unthresholded_transform_probabilistic_4000pts
+      - name: model2
+        # 10000 pts: medium point_dropout (0.24), n_shells=5, r_max=0.88, lmax=8
+        lmax: 8
+        bispec_lmax: 8
+        r_max: 0.8800
+        n_shells: 5
+        head_dropout: 0.3619
+        glob_noise: 0.0953
+        clean_probability: 0.0250
+        density_noise: 0.2500
+        point_dropout: 0.2400
+        learning_rate: 0.000850
+        warmup_frac: 0.0067
+        label_smoothing: 0.1450
+        weight_decay: 0.0580
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/kradziejewski/ligand-identification/data/unthresholded_transform_probabilistic_10000pts
+      - name: model3
+        # 25000 pts: high point_dropout (0.30) to regularize dense cloud, fine shells (n_shells=5, r_max=0.81), lmax=9
+        lmax: 9
+        bispec_lmax: 8
+        r_max: 0.8100
+        n_shells: 5
+        head_dropout: 0.3750
+        glob_noise: 0.0980
+        clean_probability: 0.0150
+        density_noise: 0.2700
+        point_dropout: 0.3000
+        learning_rate: 0.000800
+        warmup_frac: 0.0067
+        label_smoothing: 0.1450
+        weight_decay: 0.0600
+        widths: [1024, 512]
+        gram: density_full
+        pow_mode: diag
+        data_path: /home/kradziejewski/ligand-identification/data/unthresholded_transform_probabilistic_25000pts

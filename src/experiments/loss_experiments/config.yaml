@@ -1,0 +1,37 @@
+wandb:
+  project: ligand-identification-losses
+  experiment: loss-comparison
+
+# Set this to the ensemble run_id whose backbones should be evaluated.
+run_id: null
+
+ensemble:
+  name: experiment-losses
+  data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+  epochs: 30
+  patience: 8
+  unfreeze_epoch: 5
+  learning_rate: 0.001
+  weight_decay: 0.00005
+
+models:
+  - name: model1
+    lmax: 6
+    data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+  - name: model2
+    lmax: 6
+    data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+  - name: model3
+    lmax: 6
+    data_path: /home/abielska/ligand-identification/data/unthresholded_transform_probabilistic
+
+losses:
+  - name: baseline
+    label_smoothing: 0.05
+  - name: weighted_ce
+  - name: logit_adjusted_ce
+    tau: 1.0
+  - name: focal
+    gamma: 2.0
+
+random_seed: 0

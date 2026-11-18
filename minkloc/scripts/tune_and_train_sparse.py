@@ -162,6 +162,7 @@ def train(
     run,
     checkpoint: Path,
     trial=None,
+    objective_metric: str = "loss",
     progress_label: str = "training",
 ) -> Dict[str, float]:
     train_loader = loader(train_data, config, shuffle=True, seed=seed)
@@ -193,6 +194,7 @@ def train(
     )
     best_loss = math.inf
     best_accuracy = 0.0
+    best_objective = math.inf if objective_metric == "loss" else -math.inf
     stale_epochs = 0
 
     epoch_progress = tqdm(
@@ -264,9 +266,18 @@ def train(
                 model, validation_loader, criterion, device
             )
             metrics.update({"validation/loss": validation_loss})
-            if validation_loss < best_loss:
-                best_loss = validation_loss
-                best_accuracy = validation_accuracy
+            best_loss = min(best_loss, validation_loss)
+            best_accuracy = max(best_accuracy, validation_accuracy)
+            objective_value = (
+                validation_loss if objective_metric == "loss" else validation_accuracy
+            )
+            improved = (
+                objective_value < best_objective
+                if objective_metric == "loss"
+                else objective_value > best_objective
+            )
+            if improved:
+                best_objective = objective_value
                 stale_epochs = 0
                 torch.save(model.state_dict(), checkpoint)
             else:
@@ -287,7 +298,7 @@ def train(
                 }
             )
             if trial is not None:
-                trial.report(validation_accuracy, epoch)
+                trial.report(objective_value, epoch)
                 if trial.should_prune():
                     raise optuna.TrialPruned()
             epoch_progress.set_postfix(
@@ -349,17 +360,19 @@ def run_tuning(
     project: str,
     entity: str,
     error_path: Path,
+    objective_metric: str,
 ):
     dataset_path = resolve_path(dataset["path"])
     labels = class_mapping(dataset_path)
     train_data = load_split(dataset_path, "train", labels)
     validation_data = load_split(dataset_path, "val", labels)
     storage = f"sqlite:///{(output_dir / 'optuna.db').resolve()}"
+    study_name = f"hpo-{dataset['name']}-{objective_metric}"
     study = optuna.create_study(
-        study_name=f"hpo-{dataset['name']}",
+        study_name=study_name,
         storage=storage,
         load_if_exists=True,
-        direction="maximize",
+        direction="minimize" if objective_metric == "loss" else "maximize",
         sampler=optuna.samplers.TPESampler(seed=int(base_config["seed"])),
         pruner=optuna.pruners.MedianPruner(n_startup_trials=2),
     )
@@ -380,7 +393,12 @@ def run_tuning(
                 group=f"hpo-{dataset['name']}",
                 job_type="hyperparameter-search",
                 tags=["hpo", dataset["name"]],
-                config={"dataset": dataset["name"], "split": "train-val", **params},
+                config={
+                    "dataset": dataset["name"],
+                    "split": "train-val",
+                    "objective": objective_metric,
+                    **params,
+                },
                 settings=wandb.Settings(init_timeout=180),
                 reinit=True,
             )
@@ -398,12 +416,16 @@ def run_tuning(
                 run,
                 checkpoint,
                 trial=trial,
+                objective_metric=objective_metric,
                 progress_label=f"trial {trial.number} training",
             )
             log_checkpoint_artifact(run, checkpoint, dataset["name"], "hpo")
             run.summary.update(metrics)
             trial.set_user_attr("best_validation_loss", metrics["best_validation_loss"])
-            return metrics["best_validation_accuracy"]
+            trial.set_user_attr("best_validation_accuracy", metrics["best_validation_accuracy"])
+            return metrics[
+                f"best_validation_{objective_metric}"
+            ]
         except optuna.TrialPruned:
             if run is not None:
                 run.summary["pruned"] = True
@@ -482,7 +504,11 @@ def run_tuning(
         "best_validation_loss": best_trial.user_attrs.get(
             "best_validation_loss", float("nan")
         ),
-        "best_validation_accuracy": best_trial.value,
+        "best_validation_accuracy": best_trial.user_attrs.get(
+            "best_validation_accuracy", float("nan")
+        ),
+        "objective_metric": objective_metric,
+        "objective_value": best_trial.value,
         "trial": best_trial.number,
         "study_name": study.study_name,
         "completed_trials": sum(
@@ -585,14 +611,137 @@ def run_final(dataset, base_config, best, output_dir: Path, project: str, entity
     return {"test_loss": test_loss, "test_accuracy": test_accuracy}
 
 
+def run_test_only(
+    dataset,
+    base_config,
+    best,
+    output_dir: Path,
+    project: str,
+    entity: str,
+):
+    """Evaluate an existing final checkpoint on test without retraining."""
+    dataset_path = resolve_path(dataset["path"])
+    labels = class_mapping(dataset_path)
+    test_split = "test" if (dataset_path / "test").is_dir() else "holdout"
+    test_data = load_split(dataset_path, test_split, labels)
+    config = dataset_config(base_config, best)
+    checkpoint = output_dir / dataset["name"] / "final.pt"
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"Missing final checkpoint: {checkpoint}")
+
+    device = torch.device(
+        "cuda" if torch.cuda.is_available() and base_config["device"] != "cpu" else "cpu"
+    )
+    model = models.create(
+        str(config["model"]),
+        overrides={
+            key: config[key] for key in NETWORK_HPARAMETERS if key in config
+        },
+    ).to(device)
+    state = torch.load(checkpoint, map_location=device)
+    model.load_state_dict(state.get("state_dict", state))
+    criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
+    test_loss, _, predictions, targets = evaluate(
+        model,
+        loader(test_data, config, shuffle=False, seed=int(base_config["seed"])),
+        criterion,
+        device,
+    )
+    metrics = log.compute_metrics(predictions, targets)
+    test_metrics = {
+        key.replace("eval/", "test/", 1): value
+        for key, value in metrics.items()
+    }
+
+    run = wandb.init(
+        project=project,
+        entity=entity or None,
+        name=f"test-evaluation-{dataset['name']}",
+        group="test-evaluation",
+        job_type="test-evaluation",
+        tags=["test", "final-checkpoint", dataset["name"]],
+        config={
+            "dataset": dataset["name"],
+            "split": test_split,
+            "checkpoint": str(checkpoint),
+            **{
+                key: best[key]
+                for key in (
+                    "lr",
+                    "weight_decay",
+                    "batch_size",
+                    "patience",
+                    *NETWORK_HPARAMETERS,
+                )
+                if key in best
+            },
+        },
+        settings=wandb.Settings(init_timeout=180),
+        reinit=True,
+    )
+    run.log({"test/loss": test_loss, **test_metrics})
+    run.summary.update(
+        {
+            "test_loss": test_loss,
+            "test_accuracy": test_metrics["test/accuracy"],
+            "test_mean_rank": test_metrics["test/mean_rank"],
+            "test_brier_score": test_metrics["test/brier_score"],
+        }
+    )
+    run.finish()
+    result = {
+        "test_loss": test_loss,
+        "test_accuracy": test_metrics["test/accuracy"],
+        "test_mean_rank": test_metrics["test/mean_rank"],
+        "test_brier_score": test_metrics["test/brier_score"],
+    }
+    print(f"{dataset['name']}: {json.dumps(result)}")
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=str(ROOT / "cfg" / "tune_sparse.yaml"))
-    parser.add_argument("--stage", choices=("tune", "final", "all"), default="all")
+    parser.add_argument(
+        "--objective",
+        choices=("loss", "accuracy"),
+        help="Optuna objective; overrides objective in the YAML config",
+    )
+    parser.add_argument(
+        "--stage",
+        choices=("tune", "final", "evaluate", "all"),
+        default="all",
+        help="evaluate loads existing final.pt files and runs test only",
+    )
+    parser.add_argument(
+        "--output-dir",
+        help="Override the HPO output directory, e.g. /app/hpo",
+    )
     args = parser.parse_args()
     with open(args.config) as config_file:
         config = yaml.safe_load(config_file)
-    output_dir = resolve_path(str(config["output_dir"]))
+    objective_metric = args.objective or config.get("objective", "accuracy")
+    if objective_metric not in {"loss", "accuracy"}:
+        raise ValueError("objective must be either 'loss' or 'accuracy'")
+    output_dir = (
+        Path(args.output_dir)
+        if args.output_dir
+        else resolve_path(str(config["output_dir"]))
+    )
+    if args.stage == "evaluate":
+        candidates = [output_dir, ROOT / "hpo"]
+        output_dir = next(
+            (
+                candidate
+                for candidate in candidates
+                if (candidate / "best_parameters.json").is_file()
+                and all(
+                    (candidate / dataset["name"] / "final.pt").is_file()
+                    for dataset in config["datasets"]
+                )
+            ),
+            output_dir,
+        )
     output_dir.mkdir(parents=True, exist_ok=True)
     log_path = output_dir / "tuning.log"
     error_path = output_dir / "errors.log"
@@ -610,7 +759,7 @@ def main() -> None:
             seed_everything(int(config["seed"]))
             project = str(config["project"])
             entity = str(config.get("entity", ""))
-            results_path = output_dir / "best_hyperparameters.json"
+            results_path = output_dir / "best_parameters.json"
             results = {}
 
             if args.stage in ("tune", "all"):
@@ -622,13 +771,51 @@ def main() -> None:
                 for dataset in dataset_progress:
                     dataset_progress.set_postfix(dataset=dataset["name"])
                     results[dataset["name"]] = run_tuning(
-                        dataset, config, output_dir, project, entity, error_path
+                        dataset,
+                        config,
+                        output_dir,
+                        project,
+                        entity,
+                        error_path,
+                        objective_metric,
                     )
                     write_json_atomically(results_path, results)
                 dataset_progress.close()
             if args.stage == "final":
                 with open(results_path) as results_file:
                     results = json.load(results_file)
+            if args.stage == "evaluate":
+                with open(results_path) as results_file:
+                    results = json.load(results_file)
+                for dataset in tqdm(
+                    config["datasets"], desc="test evaluation", unit="dataset"
+                ):
+                    try:
+                        results[dataset["name"]]["test_evaluation"] = run_test_only(
+                            dataset,
+                            config,
+                            results[dataset["name"]],
+                            output_dir,
+                            project,
+                            entity,
+                        )
+                    except Exception:
+                        append_error(
+                            error_path,
+                            "\n".join(
+                                [
+                                    f"\n[{datetime.now().isoformat()}] Test evaluation failure",
+                                    f"dataset={dataset['name']}",
+                                    traceback.format_exc(),
+                                    "-" * 80,
+                                ]
+                            ),
+                        )
+                        print(
+                            f"Test evaluation failed for {dataset['name']}; "
+                            f"see {error_path}"
+                        )
+                write_json_atomically(results_path, results)
             if args.stage in ("final", "all"):
                 for dataset in tqdm(config["datasets"], desc="final datasets", unit="dataset"):
                     final_metrics = run_final(

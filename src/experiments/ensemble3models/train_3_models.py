@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import hydra
+import pytorch_lightning as pl
 from omegaconf import DictConfig, OmegaConf
 
 from src.scripts.train import run_training
@@ -10,7 +11,7 @@ from src.utils.set_seed import set_seed
 
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG = ROOT / "configs" / "config.yaml"
-MODEL_CONFIG = ROOT / "configs" / "model" / "spectral.yaml"
+MODEL_CONFIG = ROOT / "configs" / "model" / "spectral_best.yaml"
 MACHINE_CONFIG = ROOT / "configs" / "machine" / "hpc.yaml"
 EXPERIMENT_CONFIG = Path(__file__).with_name("config.yaml")
 EXPERIMENT_ARGS = parse_experiment_args()
@@ -79,18 +80,32 @@ def main(experiment_cfg: DictConfig) -> None:
     )
     run_id = experiment_cfg.run_id
     print(f"Training ensemble run: {run_id}")
-    for model_cfg in experiment_cfg.models:
+    base_seed = int(experiment_cfg.seed)
+    set_seed(base_seed)
+    pl.seed_everything(base_seed, workers=True)
+    for i, model_cfg in enumerate(experiment_cfg.models):
         cfg = build_config(model_cfg)
+        model_seed = base_seed + i
+        cfg.seed = model_seed  # used by the data loaders
+        set_seed(model_seed)
+        pl.seed_everything(model_seed, workers=True)
         cfg.wandb.project = experiment_cfg.wandb.project
         cfg.wandb.experiment = experiment_cfg.wandb.experiment
-        cfg.train.loss = OmegaConf.create(
-            OmegaConf.to_container(experiment_cfg.loss, resolve=True)
-        )
-        cfg.wandb.run_name = f"{run_id}-{cfg.wandb.run_name}"
-        cfg.wandb.tags = [f"run:{run_id}", cfg.wandb.experiment, *list(cfg.wandb.tags)]
-        set_seed(cfg.seed)
-        run_training(cfg)
+        
+        loss_cfg = OmegaConf.to_container(experiment_cfg.loss, resolve=True)
+        per_model_ls = model_cfg.get("label_smoothing")  # raw entry, includes values from the <<: *tNN anchor
+        if per_model_ls is not None and loss_cfg.get("name", "baseline") == "baseline":
+            loss_cfg["label_smoothing"] = float(per_model_ls)
+        cfg.train.loss = OmegaConf.create(loss_cfg)
 
+        cfg.wandb.run_name = f"{run_id}-{cfg.wandb.run_name}"
+        cfg.wandb.tags = [
+            f"run:{run_id}",
+            cfg.wandb.experiment,
+            f"seed:{model_seed}",
+            *list(cfg.wandb.tags),
+        ]
+        run_training(cfg)
 
 if __name__ == "__main__":
     main()

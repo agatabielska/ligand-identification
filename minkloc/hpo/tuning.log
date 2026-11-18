@@ -1,0 +1,101 @@
+
+[2026-11-05T13:30:06.066345] Starting stage: evaluate
+
+[2026-11-05T13:30:46.541158] Starting stage: evaluate
+test evaluation:   0%|                                                                 | 0/3 [00:00<?, ?dataset/s][34m[1mwandb[0m: Using wandb-core as the SDK backend.  Please refer to https://wandb.me/wandb-core for more information.
+[34m[1mwandb[0m: Currently logged in as: [33magatabielska027[0m ([33magata-bielska[0m). Use [1m`wandb login --relogin`[0m to force relogin
+[34m[1mwandb[0m: Tracking run with wandb version 0.18.7
+[34m[1mwandb[0m: Run data is saved locally in [35m[1m/app/scripts/wandb/run-20261105_133841-ndtbjiga[0m
+[34m[1mwandb[0m: Run [1m`wandb offline`[0m to turn off syncing.
+[34m[1mwandb[0m: Syncing run [33mtest-evaluation-unthresholded-transform-probabilistic[0m
+[34m[1mwandb[0m:  View project at [34m[4mhttps://wandb.ai/agata-bielska/ligans-hpo-2[0m
+[34m[1mwandb[0m:  View run at [34m[4mhttps://wandb.ai/agata-bielska/ligans-hpo-2/runs/ndtbjiga[0m
+[34m[1mwandb[0m: 0.003 MB of 0.003 MB uploaded
+[Am[2K[34m[1mwandb[0m: 0.003 MB of 0.003 MB uploaded
+[Am[2K[34m[1mwandb[0m:                                                                                
+[34m[1mwandb[0m: 0.003 MB of 0.003 MB uploaded
+[Am[2K[34m[1mwandb[0m: 
+[34m[1mwandb[0m: Run summary:
+[34m[1mwandb[0m:        test/accuracy 0.74742
+[34m[1mwandb[0m:     test/brier_score 0.39158
+[34m[1mwandb[0m:            test/loss 1.25155
+[34m[1mwandb[0m:    test/macro_recall 0.47415
+[34m[1mwandb[0m:       test/mean_rank 2.84042
+[34m[1mwandb[0m:        test/micro_f1 0.74742
+[34m[1mwandb[0m: test/micro_precision 0.74742
+[34m[1mwandb[0m:    test/micro_recall 0.74742
+[34m[1mwandb[0m:  test/top10_accuracy 0.95969
+[34m[1mwandb[0m:  test/top20_accuracy 0.97571
+[34m[1mwandb[0m:   test/top5_accuracy 0.93266
+[34m[1mwandb[0m:        test_accuracy 0.74742
+[34m[1mwandb[0m:     test_brier_score 0.39158
+[34m[1mwandb[0m:            test_loss 1.25155
+[34m[1mwandb[0m:       test_mean_rank 2.84042
+[34m[1mwandb[0m: 
+[34m[1mwandb[0m:  View run [33mtest-evaluation-unthresholded-transform-probabilistic[0m at: [34m[4mhttps://wandb.ai/agata-bielska/ligans-hpo-2/runs/ndtbjiga[0m
+[34m[1mwandb[0m:  View project at: [34m[4mhttps://wandb.ai/agata-bielska/ligans-hpo-2[0m
+[34m[1mwandb[0m: Synced 5 W&B file(s), 0 media file(s), 0 artifact file(s) and 0 other file(s)
+[34m[1mwandb[0m: Find logs at: [35m[1m./wandb/run-20261105_133841-ndtbjiga/logs[0m
+unthresholded-transform-probabilistic: {"test_loss": 1.2515461412333924, "test_accuracy": 0.7474187612533569, "test_mean_rank": 2.840419054031372, "test_brier_score": 0.39157935976982117}
+test evaluation:  33%|##################6                                     | 1/3 [07:58<15:56, 478.46s/dataset][34m[1mwandb[0m: Tracking run with wandb version 0.18.7
+[34m[1mwandb[0m: Run data is saved locally in [35m[1m/app/scripts/wandb/run-20261105_134109-65n530g4[0m
+[34m[1mwandb[0m: Run [1m`wandb offline`[0m to turn off syncing.
+[34m[1mwandb[0m: Syncing run [33mtest-evaluation-thresholded-transform-probabilistic[0m
+[34m[1mwandb[0m:  View project at [34m[4mhttps://wandb.ai/agata-bielska/ligans-hpo-2[0m
+[34m[1mwandb[0m:  View run at [34m[4mhttps://wandb.ai/agata-bielska/ligans-hpo-2/runs/65n530g4[0m
+[34m[1mwandb[0m:                                                                                
+[34m[1mwandb[0m: 
+[34m[1mwandb[0m: Run summary:
+[34m[1mwandb[0m:        test/accuracy 0.6589
+[34m[1mwandb[0m:     test/brier_score 0.51624
+[34m[1mwandb[0m:            test/loss 1.70718
+[34m[1mwandb[0m:    test/macro_recall 0.3754
+[34m[1mwandb[0m:       test/mean_rank 3.93433
+[34m[1mwandb[0m:        test/micro_f1 0.6589
+[34m[1mwandb[0m: test/micro_precision 0.6589
+[34m[1mwandb[0m:    test/micro_recall 0.6589
+[34m[1mwandb[0m:  test/top10_accuracy 0.93114
+[34m[1mwandb[0m:  test/top20_accuracy 0.95726
+[34m[1mwandb[0m:   test/top5_accuracy 0.88726
+[34m[1mwandb[0m:        test_accuracy 0.6589
+[34m[1mwandb[0m:     test_brier_score 0.51624
+[34m[1mwandb[0m:            test_loss 1.70718
+[34m[1mwandb[0m:       test_mean_rank 3.93433
+[34m[1mwandb[0m: 
+[34m[1mwandb[0m:  View run [33mtest-evaluation-thresholded-transform-probabilistic[0m at: [34m[4mhttps://wandb.ai/agata-bielska/ligans-hpo-2/runs/65n530g4[0m
+[34m[1mwandb[0m:  View project at: [34m[4mhttps://wandb.ai/agata-bielska/ligans-hpo-2[0m
+[34m[1mwandb[0m: Synced 5 W&B file(s), 0 media file(s), 0 artifact file(s) and 0 other file(s)
+[34m[1mwandb[0m: Find logs at: [35m[1m./wandb/run-20261105_134109-65n530g4/logs[0m
+thresholded-transform-probabilistic: {"test_loss": 1.707181400591448, "test_accuracy": 0.6588976383209229, "test_mean_rank": 3.934330463409424, "test_brier_score": 0.5162367820739746}
+test evaluation:  67%|#####################################3                  | 2/3 [10:26<04:44, 284.11s/dataset][34m[1mwandb[0m: Tracking run with wandb version 0.18.7
+[34m[1mwandb[0m: Run data is saved locally in [35m[1m/app/scripts/wandb/run-20261105_134548-zizvkzhz[0m
+[34m[1mwandb[0m: Run [1m`wandb offline`[0m to turn off syncing.
+[34m[1mwandb[0m: Syncing run [33mtest-evaluation-thresholded-transform-uniform[0m
+[34m[1mwandb[0m:  View project at [34m[4mhttps://wandb.ai/agata-bielska/ligans-hpo-2[0m
+[34m[1mwandb[0m:  View run at [34m[4mhttps://wandb.ai/agata-bielska/ligans-hpo-2/runs/zizvkzhz[0m
+[34m[1mwandb[0m:                                                                                
+[34m[1mwandb[0m: 
+[34m[1mwandb[0m: Run summary:
+[34m[1mwandb[0m:        test/accuracy 0.66862
+[34m[1mwandb[0m:     test/brier_score 0.49857
+[34m[1mwandb[0m:            test/loss 1.65173
+[34m[1mwandb[0m:    test/macro_recall 0.3789
+[34m[1mwandb[0m:       test/mean_rank 4.32121
+[34m[1mwandb[0m:        test/micro_f1 0.66862
+[34m[1mwandb[0m: test/micro_precision 0.66862
+[34m[1mwandb[0m:    test/micro_recall 0.66862
+[34m[1mwandb[0m:  test/top10_accuracy 0.92241
+[34m[1mwandb[0m:  test/top20_accuracy 0.95164
+[34m[1mwandb[0m:   test/top5_accuracy 0.87663
+[34m[1mwandb[0m:        test_accuracy 0.66862
+[34m[1mwandb[0m:     test_brier_score 0.49857
+[34m[1mwandb[0m:            test_loss 1.65173
+[34m[1mwandb[0m:       test_mean_rank 4.32121
+[34m[1mwandb[0m: 
+[34m[1mwandb[0m:  View run [33mtest-evaluation-thresholded-transform-uniform[0m at: [34m[4mhttps://wandb.ai/agata-bielska/ligans-hpo-2/runs/zizvkzhz[0m
+[34m[1mwandb[0m:  View project at: [34m[4mhttps://wandb.ai/agata-bielska/ligans-hpo-2[0m
+[34m[1mwandb[0m: Synced 5 W&B file(s), 0 media file(s), 0 artifact file(s) and 0 other file(s)
+[34m[1mwandb[0m: Find logs at: [35m[1m./wandb/run-20261105_134548-zizvkzhz/logs[0m
+thresholded-transform-uniform: {"test_loss": 1.6517308659731635, "test_accuracy": 0.6686152219772339, "test_mean_rank": 4.321211814880371, "test_brier_score": 0.4985654652118683}
+test evaluation: 100%|########################################################| 3/3 [15:05<00:00, 281.76s/dataset]test evaluation: 100%|########################################################| 3/3 [15:05<00:00, 301.83s/dataset]
+[2026-11-05T13:45:52.073875] Finished stage: evaluate

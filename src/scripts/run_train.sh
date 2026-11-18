@@ -24,14 +24,28 @@
 # uv run -m src.scripts.train paths.data_dir=data/unthresholded_transform_probabilistic model=clifford wandb.run_name=unthresholded_probabilistic_clifford_flat_input_scalarshell_fixed
 
 
-uv run -m src.scripts.train paths.data_dir=data/unthresholded_transform_probabilistic model=spectral wandb.run_name=UP_SOTA
+# uv run -m src.scripts.train paths.data_dir=data/unthresholded_transform_probabilistic model=spectral wandb.run_name=UP_SOTA-test2
 
 # loss experiments
 # uv run -m src.experiments.loss_experiments.e3nn_loss_experiments
+export RUN_NUM="${RUN_NUM:-7}"
+export RUN_TAG="${RUN_TAG:-optimized}"
+export CONFIG_NAME="${CONFIG_NAME:-config}"
+export FIRST_EXPERIMENT="${FIRST_EXPERIMENT:-1}"
+export N="${N:-21}"
 
-# build e3nn model with ensemble of 3 models
-# uv run -m src.experiments.ensemble3models.train_3_models --experiment-number experiment1 --run-id experiment1-run1
-# uv run -m src.experiments.ensemble3models.train_head --experiment-number experiment1 --run-id experiment1-run1
-
+# Build the e3nn ensemble and its head for the selected config and experiment range.
+for ((i = FIRST_EXPERIMENT; i <= N; i++)); do
+  experiment="experiment${i}"
+  run_id="${experiment}-${RUN_TAG}-${RUN_NUM}"
+  uv run -m src.experiments.ensemble3models.train_3_models \
+    --config-name "${CONFIG_NAME}" \
+    --experiment-number "${experiment}" \
+    --run-id "${run_id}"
+  uv run -m src.experiments.ensemble3models.train_head \
+    --config-name "${CONFIG_NAME}" \
+    --experiment-number "${experiment}" \
+    --run-id "${run_id}"
+done
 
 # uv run -m src.scripts.train paths.data_dir=data/thresholded_transform_probabilistic model=clifford wandb.run_name=UPC_SOTA

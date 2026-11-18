@@ -1,5 +1,5 @@
 defaults:
-  - model: spectral
+  - model: spectral_best
   - machine: hpc
   - _self_
 

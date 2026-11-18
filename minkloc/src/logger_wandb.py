@@ -23,9 +23,14 @@ def get_run(tags: Union[List[str], None] = None):
 
 
 def compute_metrics(preds: torch.Tensor, target: torch.Tensor) -> dict:
-    """Compute all metrics and return as a flat dict with 'eval/' prefix."""
-    target_idx  = target.long()
+    """Compute classification metrics, including multiclass Brier score."""
+    target_idx = target.long().reshape(-1)
     num_classes = preds.shape[1]
+    probabilities = torch.softmax(preds, dim=1)
+    one_hot_target = torch.nn.functional.one_hot(
+        target_idx, num_classes=num_classes
+    ).to(dtype=probabilities.dtype)
+    brier_score = (probabilities - one_hot_target).square().sum(dim=1).mean()
     ranks = (preds.argsort(dim=1, descending=True) == target_idx.unsqueeze(1)).nonzero(
         as_tuple=False
     )[:, 1] + 1
@@ -47,6 +52,7 @@ def compute_metrics(preds: torch.Tensor, target: torch.Tensor) -> dict:
         "eval/micro_precision": to_float(torchmetrics.functional.precision(preds, target_idx, average="micro", num_classes=num_classes)),
         "eval/micro_f1":        to_float(torchmetrics.functional.f1_score(preds, target_idx, average="micro", num_classes=num_classes)),
         "eval/mean_rank":       to_float(ranks.float().mean()),
+        "eval/brier_score":     to_float(brier_score),
     }
 
 

@@ -1,0 +1,122 @@
+{
+  "unthresholded-transform-probabilistic": {
+    "lr": 0.0032723202339381575,
+    "weight_decay": 2.3928632489294305e-05,
+    "batch_size": 16,
+    "patience": 2,
+    "planes": [
+      128,
+      256,
+      128,
+      64
+    ],
+    "layers": [
+      4,
+      4,
+      4,
+      4
+    ],
+    "num_top_down": 2,
+    "conv0_kernel_size": 3,
+    "feature_size": 128,
+    "block": "ECABasicBlock",
+    "pooling": "netvlad",
+    "best_validation_loss": 0.9693207209444444,
+    "best_validation_accuracy": 0.7241856455802917,
+    "trial": 18,
+    "study_name": "hpo-unthresholded-transform-probabilistic",
+    "completed_trials": 4,
+    "pruned_trials": 41,
+    "failed_trials": 5,
+    "final": {
+      "test_loss": 1.251546132965041,
+      "test_accuracy": 0.7474187612533569
+    },
+    "test_evaluation": {
+      "test_loss": 1.2515461412333924,
+      "test_accuracy": 0.7474187612533569,
+      "test_mean_rank": 2.840419054031372,
+      "test_brier_score": 0.39157935976982117
+    }
+  },
+  "thresholded-transform-probabilistic": {
+    "lr": 0.0028792971087584457,
+    "weight_decay": 0.00026130335105173114,
+    "batch_size": 32,
+    "patience": 2,
+    "planes": [
+      64,
+      128,
+      64,
+      32
+    ],
+    "layers": [
+      4,
+      4,
+      4,
+      4
+    ],
+    "num_top_down": 2,
+    "conv0_kernel_size": 7,
+    "feature_size": 128,
+    "block": "BasicBlock",
+    "pooling": "netvladgc",
+    "best_validation_loss": 1.2660853017619067,
+    "best_validation_accuracy": 0.6688110828399658,
+    "trial": 21,
+    "study_name": "hpo-thresholded-transform-probabilistic",
+    "completed_trials": 9,
+    "pruned_trials": 41,
+    "failed_trials": 0,
+    "final": {
+      "test_loss": 1.7071813723842242,
+      "test_accuracy": 0.6588976383209229
+    },
+    "test_evaluation": {
+      "test_loss": 1.707181400591448,
+      "test_accuracy": 0.6588976383209229,
+      "test_mean_rank": 3.934330463409424,
+      "test_brier_score": 0.5162367820739746
+    }
+  },
+  "thresholded-transform-uniform": {
+    "lr": 0.0016447804480294993,
+    "weight_decay": 0.0002915728605568913,
+    "batch_size": 32,
+    "patience": 2,
+    "planes": [
+      192,
+      384,
+      192,
+      96
+    ],
+    "layers": [
+      4,
+      4,
+      4,
+      4
+    ],
+    "num_top_down": 2,
+    "conv0_kernel_size": 3,
+    "feature_size": 128,
+    "block": "BasicBlock",
+    "pooling": "netvlad",
+    "best_validation_loss": 1.2507467667617704,
+    "best_validation_accuracy": 0.6730455756187439,
+    "trial": 17,
+    "study_name": "hpo-thresholded-transform-uniform",
+    "completed_trials": 11,
+    "pruned_trials": 37,
+    "failed_trials": 2,
+    "final": {
+      "test_loss": 1.651730867079551,
+      "test_accuracy": 0.6686152219772339
+    },
+    "test_evaluation": {
+      "test_loss": 1.6517308659731635,
+      "test_accuracy": 0.6686152219772339,
+      "test_mean_rank": 4.321211814880371,
+      "test_brier_score": 0.4985654652118683
+    }
+  }
+}

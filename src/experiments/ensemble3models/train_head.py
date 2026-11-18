@@ -25,7 +25,6 @@ from src.utils.set_seed import set_seed
 
 
 ROOT = Path(__file__).resolve().parents[3]
-set_seed(42)
 
 class DelayedEarlyStopping(EarlyStopping):
     def __init__(self, start_epoch, **kw):
@@ -77,7 +76,7 @@ def _resolve_backbone_dirs(experiment_cfg: DictConfig) -> list[Path]:
 class SynchronizedEnsembleLoader:
     """Batch aligned samples from one spectral loader per backbone source."""
 
-    def __init__(self, loaders, shuffle: bool):
+    def __init__(self, loaders, shuffle: bool, seed: int = 42):
         self.loaders = loaders
         self.shuffle = shuffle
         sizes = [len(loader.y) for loader in loaders]
@@ -89,17 +88,17 @@ class SynchronizedEnsembleLoader:
         self.y = labels
         self.batch_size = loaders[0].batch_size
         self.device = loaders[0].device
+        self.generator = torch.Generator(device="cpu")
+        self.generator.manual_seed(seed)
 
     def __len__(self):
         return (len(self.y) + self.batch_size - 1) // self.batch_size
 
     def __iter__(self):
         index_device = self.device if self.loaders[0].on_gpu else "cpu"
-        indices = (
-            torch.randperm(len(self.y), device=index_device)
-            if self.shuffle
-            else torch.arange(len(self.y), device=index_device)
-        )
+        indices = torch.randperm(len(self.y), generator=self.generator) if self.shuffle else torch.arange(len(self.y))
+        if index_device != "cpu":
+            indices = indices.to(index_device)
         for start in range(0, len(self.y), self.batch_size):
             batch_indices = indices[start : start + self.batch_size]
             sources = []
@@ -116,7 +115,8 @@ class SynchronizedEnsembleLoader:
 class StackedHead(pl.LightningModule):
     def __init__(
         self, backbones, num_classes, learning_rate, weight_decay, unfreeze_epoch,
-        loss_cfg=None, class_counts=None, feature_noise=0.2, backbone_lr_scale=0.1
+        loss_cfg=None, class_counts=None, feature_noise=0.2, backbone_lr_scale=0.1,
+        head_widths=(), head_dropout=0.2,
     ):
         super().__init__()
         self.backbones = nn.ModuleList(backbones)
@@ -134,26 +134,29 @@ class StackedHead(pl.LightningModule):
             for model in backbones
         )
         self.backbone_lr_scale = backbone_lr_scale
-        # replaces self.classifier
         self.norm = nn.LayerNorm(feature_size)
-        self.dropout = nn.Dropout(0.2)
-        self.correction = nn.Linear(feature_size, num_classes)
-        nn.init.zeros_(self.correction.weight)
-        nn.init.zeros_(self.correction.bias)
+        head_layers = [nn.Dropout(head_dropout)]
+        previous = feature_size
+        for width in head_widths:
+            head_layers.extend([nn.Linear(previous, width), nn.GELU(), nn.Dropout(head_dropout)])
+            previous = width
+        head_layers.append(nn.Linear(previous, num_classes))
+        self.correction = nn.Sequential(*head_layers)
+        nn.init.zeros_(self.correction[-1].weight)
+        nn.init.zeros_(self.correction[-1].bias)
         self._set_backbones_trainable(False)
 
     def _set_backbones_trainable(self, trainable):
         for backbone in self.backbones:
             for p in backbone.parameters():
                 p.requires_grad = trainable
-            backbone.eval()
+            backbone.train(trainable)
 
     def on_train_epoch_start(self):
         self._set_backbones_trainable(self.current_epoch >= self.unfreeze_epoch)
 
     def forward(self, batch):
         sources, _ = batch
-        frozen = self.current_epoch < self.unfreeze_epoch and self.training
         feats, base_logits = [], []
         for model, (x, g) in zip(self.backbones, sources):
             f = model.encode_features(x, self._prepare_globals(model, g))
@@ -165,8 +168,7 @@ class StackedHead(pl.LightningModule):
             feats.append(f)
             base_logits.append(model.head(f))
         base = torch.stack(base_logits).mean(0)
-        z = self.dropout(self.norm(torch.cat(feats, -1)))
-        return base + self.correction(z)
+        return base + self.correction(self.norm(torch.cat(feats, -1)))
 
     def _step(self, batch, prefix):
         _, y = batch
@@ -216,6 +218,9 @@ def run_training(experiment_cfg: DictConfig):
         raise ValueError("Expected exactly three backbone models.")
 
     model_cfgs = [build_config(model_cfg) for model_cfg in experiment_cfg.models]
+    seed = int(experiment_cfg.get("seed", 42))
+    set_seed(seed)
+    pl.seed_everything(seed, workers=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     backbones = []
     run_dirs = _resolve_backbone_dirs(experiment_cfg)
@@ -234,13 +239,13 @@ def run_training(experiment_cfg: DictConfig):
         data_cfgs.append(model_cfg)
     split_loaders = [build_data(cfg, "spectral") for cfg in data_cfgs]
     train_loader = SynchronizedEnsembleLoader(
-        [loaders[0] for loaders in split_loaders], shuffle=True
+        [loaders[0] for loaders in split_loaders], shuffle=True, seed=seed
     )
     val_loader = SynchronizedEnsembleLoader(
-        [loaders[1] for loaders in split_loaders], shuffle=False
+        [loaders[1] for loaders in split_loaders], shuffle=False, seed=seed
     )
     test_loader = SynchronizedEnsembleLoader(
-        [loaders[2] for loaders in split_loaders], shuffle=False
+        [loaders[2] for loaders in split_loaders], shuffle=False, seed=seed
     )
     num_classes = int(torch.cat((train_loader.y, val_loader.y, test_loader.y)).max().item() + 1)
     class_counts = torch.bincount(train_loader.y, minlength=num_classes)
@@ -250,7 +255,9 @@ def run_training(experiment_cfg: DictConfig):
                         feature_noise=float(ensemble_cfg.get("feature_noise", 0.2)),
                         backbone_lr_scale=float(
                             ensemble_cfg.get("backbone_lr_scale", 0.1)
-                        ))
+                        ),
+                        head_widths=tuple(ensemble_cfg.get("head_widths", ())),
+                        head_dropout=float(ensemble_cfg.get("head_dropout", 0.2)))
     loss_cfg = ensemble_cfg.get("loss")
     loss_name = str(loss_cfg.get("name", "baseline") if loss_cfg is not None else "baseline")
     loss_tags = ["loss-experiment", f"loss:{loss_name}"]
@@ -288,6 +295,7 @@ def run_training(experiment_cfg: DictConfig):
             LearningRateMonitor(logging_interval="step"),
         ],
         logger=logger,
+        deterministic=True,
     )
     try:
         trainer.fit(model, train_loader, val_loader)
