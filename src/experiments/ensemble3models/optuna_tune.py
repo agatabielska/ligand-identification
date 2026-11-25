@@ -1,62 +1,327 @@
-"""Optuna tuning for the reusable stacked ensemble head.
-
-The default stage tunes only the head while all three pretrained backbones are
-frozen.  Run the same study with ``--stage whole`` after selecting the head to
-measure whether fine-tuning the backbones is worthwhile.
-"""
+"""Optuna head tuning and train+val retraining for experiment8-optimized-7."""
 
 from __future__ import annotations
 
 import argparse
 import copy
 import json
+import math
+import os
 from pathlib import Path
+from typing import Iterable
 
 import optuna
 import pytorch_lightning as pl
 import torch
+import torch.nn as nn
+import wandb
 from omegaconf import DictConfig, OmegaConf
-from pytorch_lightning.callbacks import EarlyStopping
+from pytorch_lightning.callbacks import EarlyStopping, LearningRateMonitor, ModelCheckpoint
+from pytorch_lightning.loggers import WandbLogger
 
+from src.experiments.ensemble3models.train_3_models import build_config, select_experiment
+from src.experiments.ensemble3models.train_head import SynchronizedEnsembleLoader
+from src.models.e3nn.configurable_spectral import ConfigurableSpectralModel
+from src.models.e3nn.ensemble import best_ckpt, load_model
+from src.pipeline.data_loader import build_data, validate_data_dir
+from src.scripts.hpo import merge_loaders
+from src.scripts.train import build_spectral_training
 from src.utils.set_seed import set_seed
+
+
+ROOT = Path(__file__).resolve().parents[3]
+CONFIG_PATH = Path(__file__).with_name("config.yaml")
+BASE_RUN_PATHS = (
+    "agata-bielska/ligand-identification-ensembles/3u1p3vmx",
+    "agata-bielska/ligand-identification-ensembles/hnlzk2r2",
+    "agata-bielska/ligand-identification-ensembles/and803iv",
+)
+WANDB_BASE_URL = "https://api.wandb.ai"
+
+
+def _configure_wandb(base_url: str | None = None) -> str:
+    """Select a W&B host and authenticate using the configured API key."""
+    selected_url = base_url or os.environ.get("WANDB_BASE_URL") or WANDB_BASE_URL
+    os.environ["WANDB_BASE_URL"] = selected_url
+    wandb.login(
+        key=os.environ.get("WANDB_API_KEY"),
+        host=selected_url,
+        relogin=False,
+        anonymous="never",
+    )
+    return selected_url
+
+
+class EnsembleHead(nn.Module):
+    def __init__(
+        self,
+        backbones: Iterable[nn.Module],
+        num_classes: int,
+        params: dict,
+    ) -> None:
+        super().__init__()
+        self.backbones = nn.ModuleList(list(backbones))
+        self.num_classes = num_classes
+        self.params = params
+        self.feature_noise = float(params["feature_noise"])
+        feature_size = sum(
+            model.net.d_in + (model.glob_dim if model.global_columns else 0)
+            for model in self.backbones
+        )
+        dropout = float(params["head_dropout"])
+        activation = {"ReLU": nn.ReLU, "GELU": nn.GELU, "SiLU": nn.SiLU}[params["activation"]]
+        norm_name = params["normalization"]
+
+        def norm(dim: int) -> nn.Module:
+            if norm_name == "LayerNorm":
+                return nn.LayerNorm(dim)
+            if norm_name == "BatchNorm1d":
+                return nn.BatchNorm1d(dim)
+            return nn.Identity()
+
+        kind = params["architecture"]
+        if kind == "weighted_fusion":
+            self.fusion_weights = nn.Parameter(torch.full((len(self.backbones),), 1.0 / len(self.backbones)))
+            self.residual = nn.Sequential(
+                nn.Dropout(dropout),
+                norm(num_classes),
+                nn.Linear(num_classes, num_classes),
+            )
+            self.correction = None
+            head_out = num_classes
+        elif kind == "gated_attention":
+            gate_input = feature_size
+            self.gate = nn.Sequential(
+                norm(gate_input),
+                nn.Linear(gate_input, len(self.backbones)),
+            )
+            self.residual = nn.Linear(feature_size, num_classes)
+            self.correction = None
+            head_out = num_classes
+        else:
+            layers: list[nn.Module] = [nn.Dropout(dropout), norm(feature_size)]
+            previous = feature_size
+            widths = tuple(params["hidden_widths"])
+            for width in widths:
+                layers.extend([nn.Linear(previous, width), norm(width), activation(), nn.Dropout(dropout)])
+                previous = width
+            layers.append(nn.Linear(previous, num_classes))
+            self.correction = nn.Sequential(*layers)
+            self.residual = None
+            head_out = num_classes
+
+        for module in (self.residual, self.correction):
+            if module is not None:
+                for name, value in module.named_parameters() if hasattr(module, "named_parameters") else []:
+                    if "weight" in name and value.dim() == 2:
+                        nn.init.zeros_(value)
+                    if "bias" in name:
+                        nn.init.zeros_(value)
+
+        self.feature_size = feature_size
+        self.head_out = head_out
+        self._freeze_backbones()
+
+    def _freeze_backbones(self) -> None:
+        for backbone in self.backbones:
+            backbone.requires_grad_(False)
+            backbone.eval()
+
+    @staticmethod
+    def _prepare_globals(model: ConfigurableSpectralModel, values):
+        if model.global_branch is None:
+            return None
+        values = (values - model.global_mean) / model.global_std
+        return values[:, model.global_columns]
+
+    def forward(self, sources):
+        features, logits = [], []
+        with torch.no_grad():
+            for model, (x, g) in zip(self.backbones, sources):
+                encoded = model.encode_features(x, self._prepare_globals(model, g))
+                features.append(encoded)
+                logits.append(model.head(encoded))
+        features = torch.cat(features, dim=-1)
+        logits = torch.stack(logits)
+        if self.training and self.feature_noise > 0:
+            features = features + self.feature_noise * features.std(
+                dim=0, keepdim=True
+            ) * torch.randn_like(features)
+
+        kind = self.params["architecture"]
+        temperature = float(self.params["fusion_temperature"])
+        base_scale = float(self.params["base_logit_scale"])
+        if kind == "weighted_fusion":
+            weights = torch.softmax(self.fusion_weights / temperature, dim=0)
+            base = torch.einsum("m,mbc->bc", weights, logits) * base_scale
+            return base + self.residual(base)
+        if kind == "gated_attention":
+            gates = torch.softmax(self.gate(features), dim=-1)
+            base = torch.einsum("bm,mbc->bc", gates, logits) * base_scale
+            return base + self.residual(features)
+        return logits.mean(0) * base_scale + self.correction(features)
+
+
+class EnsembleHeadModule(pl.LightningModule):
+    def __init__(
+        self,
+        backbones,
+        num_classes,
+        params,
+        class_counts,
+        use_validation_scheduler: bool = True,
+    ) -> None:
+        super().__init__()
+        self.head = EnsembleHead(backbones, num_classes, params)
+        self.num_classes = num_classes
+        self.use_validation_scheduler = use_validation_scheduler
+        counts = torch.as_tensor(class_counts, dtype=torch.long)
+        prior = (counts.float() + 1.0) / (counts.sum() + len(counts))
+        self.register_buffer("log_prior", prior.log())
+        self.params = params
+        self.save_hyperparameters(ignore=["backbones", "class_counts"])
+        if params["class_weighting"] == "inverse":
+            class_weights = 1.0 / counts.clamp_min(1)
+        elif params["class_weighting"] == "inverse_sqrt":
+            class_weights = 1.0 / counts.clamp_min(1).float().sqrt()
+        else:
+            class_weights = None
+        if class_weights is not None:
+            class_weights = class_weights / class_weights.mean()
+        self.loss_fn = nn.CrossEntropyLoss(
+            weight=class_weights,
+            label_smoothing=float(params["label_smoothing"]),
+        )
+
+    def forward(self, batch):
+        sources, _ = batch
+        return self.head(sources)
+
+    def _step(self, batch, prefix):
+        _, y = batch
+        y = y.view(-1)
+        logits = self(batch)
+        loss = self.loss_fn(logits, y)
+        acc = (logits.argmax(1) == y).float().mean()
+        pred = logits.argmax(1)
+        recalls = []
+        for cls in range(self.num_classes):
+            mask = y == cls
+            recalls.append((pred[mask] == cls).float().mean() if mask.any() else pred.new_tensor(0.0))
+        recall = torch.stack(recalls).mean()
+        self.log(f"{prefix}_loss", loss, on_step=False, on_epoch=True, batch_size=y.size(0))
+        self.log(f"{prefix}_acc", acc, on_step=False, on_epoch=True, batch_size=y.size(0))
+        self.log(f"{prefix}_macro_recall", recall, on_step=False, on_epoch=True, batch_size=y.size(0))
+        return loss
+
+    def training_step(self, batch, batch_idx):
+        return self._step(batch, "train")
+
+    def validation_step(self, batch, batch_idx):
+        return self._step(batch, "val")
+
+    def test_step(self, batch, batch_idx):
+        return self._step(batch, "test")
+
+    def configure_optimizers(self):
+        optimizer = torch.optim.AdamW(
+            self.head.parameters(),
+            lr=float(self.params["learning_rate"]),
+            weight_decay=float(self.params["weight_decay"]),
+        )
+        if (
+            self.params["scheduler"] == "CosineAnnealingLR"
+            or not self.use_validation_scheduler
+        ):
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=int(self.params["epochs"])
+            )
+            return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode="min", factor=0.5, patience=3
+        )
+        return {
+            "optimizer": optimizer,
+            "lr_scheduler": {
+                "scheduler": scheduler,
+                "monitor": "val_loss",
+                "interval": "epoch",
+            },
+        }
+
+
+class ReportValidationAcc(pl.Callback):
+    def __init__(self, trial: optuna.Trial) -> None:
+        super().__init__()
+        self.trial = trial
+
+    def on_validation_end(self, trainer, pl_module):
+        value = trainer.callback_metrics.get("val_acc")
+        if value is not None:
+            trial_value = float(value.detach().cpu())
+            self.trial.report(trial_value, step=trainer.current_epoch)
+            if self.trial.should_prune():
+                raise optuna.exceptions.TrialPruned()
 
 
 def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment-number", required=True)
-    parser.add_argument("--run-id")
-    parser.add_argument("--stage", choices=("head", "whole"), default="head")
-    parser.add_argument("--n-trials", type=int, default=30)
-    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--n-trials", type=int, default=50)
+    parser.add_argument("--study-name", default="optimize_head_ensemble")
+    parser.add_argument("--wandb-project", default="ligand-identification-ensemble-experiment8")
+    parser.add_argument(
+        "--wandb-base-url",
+        default=None,
+        help="W&B logging host; defaults to WANDB_BASE_URL or api.wandb.ai",
+    )
+    parser.add_argument(
+        "--source-wandb-base-url",
+        default=WANDB_BASE_URL,
+        help="W&B host containing the original base-model runs (default: api.wandb.ai)",
+    )
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--study-name")
-    parser.add_argument("--storage", type=Path, default=Path("results/optuna.sqlite3"))
-    parser.add_argument("--train-best", action="store_true")
+    parser.add_argument("--skip-hpo", action="store_true")
+    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument(
+        "--experiment-number",
+        default="experiment8",
+        help="Experiment key in config.yaml (for example experiment8)",
+    )
+    parser.add_argument(
+        "--run-id",
+        default="experiment8-optimized-7",
+        help="Checkpoint/run ID used by experiment8-optimized-7",
+    )
+    parser.add_argument(
+        "--base-wandb-run",
+        action="append",
+        default=None,
+        metavar="ENTITY/PROJECT/RUN_ID",
+        help="Original W&B run path for each base model (repeat exactly 3 times)",
+    )
     return parser.parse_args()
 
 
-def _load_experiment(args: argparse.Namespace) -> DictConfig:
-    from src.experiments.ensemble3models.train_3_models import select_experiment
+def _experiment(args: argparse.Namespace | None = None) -> DictConfig:
+    config = OmegaConf.load(CONFIG_PATH)
+    experiment_number = args.experiment_number if args is not None else "experiment8"
+    run_id = args.run_id if args is not None else "experiment8-optimized-7"
+    experiment = select_experiment(config, experiment_number, run_id)
+    experiment.wandb.project = experiment.wandb.project
+    experiment.wandb.experiment = experiment_number
+    return experiment
 
-    config = OmegaConf.load(Path(__file__).with_name("config.yaml"))
-    return select_experiment(config, args.experiment_number, args.run_id)
 
-
-def _build_loaders(experiment_cfg: DictConfig):
-    from src.experiments.ensemble3models.train_3_models import ROOT, build_config
-    from src.experiments.ensemble3models.train_head import SynchronizedEnsembleLoader
-    from src.pipeline.data_loader import build_data, validate_data_dir
-
-    model_cfgs = [build_config(entry) for entry in experiment_cfg.models]
-    data_path = experiment_cfg.ensemble.get("data_path")
+def _build_loaders(experiment: DictConfig):
+    model_cfgs = [build_config(entry) for entry in experiment.models]
     split_loaders = []
-    for model_cfg, entry in zip(model_cfgs, experiment_cfg.models):
-        source_path = entry.get("data_path", data_path or model_cfg.paths.data_dir)
+    for model_cfg, entry in zip(model_cfgs, experiment.models):
+        source_path = entry.get("data_path", model_cfg.paths.data_dir)
         source_path = Path(source_path)
         if not source_path.is_absolute():
             source_path = ROOT / source_path
-        model_cfg.paths.data_dir = source_path
         validate_data_dir(source_path)
+        model_cfg.paths.data_dir = str(source_path)
         split_loaders.append(build_data(model_cfg, "spectral"))
     return model_cfgs, tuple(
         SynchronizedEnsembleLoader([loaders[index] for loaders in split_loaders], shuffle=index == 0)
@@ -64,163 +329,373 @@ def _build_loaders(experiment_cfg: DictConfig):
     )
 
 
-def _load_backbones(experiment_cfg: DictConfig) -> list[ConfigurableSpectralModel]:
-    from src.experiments.ensemble3models.train_3_models import ROOT, build_config
-    from src.experiments.ensemble3models.train_head import _resolve_backbone_dirs
-    from src.models.e3nn.configurable_spectral import ConfigurableSpectralModel
-    from src.models.e3nn.ensemble import best_ckpt, load_model
-
-    model_cfgs = [build_config(entry) for entry in experiment_cfg.models]
-    device = torch.device("cpu")
-    directories = _resolve_backbone_dirs(experiment_cfg)
+def _load_pretrained_backbones(experiment: DictConfig, device):
+    model_cfgs = [build_config(entry) for entry in experiment.models]
+    dirs = [
+        ROOT / "checkpoints" / f"{experiment.run_id}-model1",
+        ROOT / "checkpoints" / f"{experiment.run_id}-model2",
+        ROOT / "checkpoints" / f"{experiment.run_id}-model3",
+    ]
     models = []
-    for model_cfg, directory in zip(model_cfgs, directories):
-        if not directory.is_absolute():
-            directory = ROOT / model_cfg.paths.model_checkpoint / directory
+    for model_cfg, directory in zip(model_cfgs, dirs):
         models.append(load_model(best_ckpt(directory), device, ConfigurableSpectralModel))
+    for model in models:
+        model.eval()
+        model.requires_grad_(False)
     return models
 
 
-def _suggest_head(trial: optuna.Trial) -> dict:
-    width_choices = {
-        "linear": (),
-        "narrow": (128,),
-        "baseline": (256,),
-        "wide": (512,),
-        "deep": (256, 128),
-        "wide_deep": (512, 256),
-    }
-    name = trial.suggest_categorical("head_shape", tuple(width_choices))
+def _suggest_head(trial: optuna.Trial, epochs: int) -> dict:
+    architecture = trial.suggest_categorical("architecture", ["weighted_fusion", "gated_attention", "mlp"])
+    hidden_widths = []
+    if architecture == "mlp":
+        n_layers = trial.suggest_int("n_hidden_layers", 1, 3)
+        hidden_widths = [
+            trial.suggest_int(f"hidden_width_{i}", 64, 512, log=True)
+            for i in range(n_layers)
+        ]
     return {
-        "head_widths": width_choices[name],
-        "head_dropout": trial.suggest_float("head_dropout", 0.0, 0.5),
-        "feature_noise": trial.suggest_float("feature_noise", 0.0, 0.5),
-        "learning_rate": trial.suggest_float("learning_rate", 1e-4, 3e-3, log=True),
-        "weight_decay": trial.suggest_float("weight_decay", 1e-6, 1e-2, log=True),
+        "architecture": architecture,
+        "hidden_widths": hidden_widths,
+        "head_dropout": trial.suggest_float("head_dropout", 0.1, 0.6),
+        "weight_decay": trial.suggest_float("weight_decay", 1e-5, 1e-1, log=True),
+        "normalization": trial.suggest_categorical("normalization", ["LayerNorm", "BatchNorm1d", "None"]),
+        "activation": trial.suggest_categorical("activation", ["ReLU", "GELU", "SiLU"]),
+        "learning_rate": trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True),
+        "scheduler": trial.suggest_categorical("scheduler", ["CosineAnnealingLR", "ReduceLROnPlateau"]),
+        "fusion_temperature": trial.suggest_float("fusion_temperature", 0.1, 3.0, log=True),
+        "base_logit_scale": trial.suggest_float("base_logit_scale", 0.5, 2.0),
+        "feature_noise": trial.suggest_float("feature_noise", 0.0, 0.3),
+        "class_weighting": trial.suggest_categorical(
+            "class_weighting", ["none", "inverse_sqrt", "inverse"]
+        ),
+        "label_smoothing": trial.suggest_float("label_smoothing", 0.0, 0.2),
+        "epochs": epochs,
     }
 
 
-def _make_model(
-    trial: optuna.Trial,
-    base_backbones,
-    train_loader,
-    num_classes: int,
-    loss_cfg,
-    stage: str,
-    epochs: int,
-) -> StackedHead:
-    from src.experiments.ensemble3models.train_head import StackedHead
-
-    params = _suggest_head(trial)
-    backbones = copy.deepcopy(base_backbones)
-    class_counts = torch.bincount(train_loader.y, minlength=num_classes)
-    return StackedHead(
-        backbones,
-        num_classes,
-        params["learning_rate"],
-        params["weight_decay"],
-        unfreeze_epoch=epochs + 1 if stage == "head" else 0,
-        loss_cfg=loss_cfg,
-        class_counts=class_counts,
-        feature_noise=params["feature_noise"],
-        backbone_lr_scale=trial.suggest_float("backbone_lr_scale", 0.01, 0.3, log=True)
-        if stage == "whole"
-        else 0.0,
-        head_widths=params["head_widths"],
-        head_dropout=params["head_dropout"],
-    )
-
-
-def tune(experiment_cfg: DictConfig, args: argparse.Namespace) -> optuna.Study:
+def tune(experiment: DictConfig, args: argparse.Namespace) -> optuna.Study:
     set_seed(args.seed)
-    _, (train_loader, val_loader, test_loader) = _build_loaders(experiment_cfg)
-    backbones = _load_backbones(experiment_cfg)
-    ensemble_cfg = experiment_cfg.ensemble
-    num_classes = int(
-        torch.cat((train_loader.y, val_loader.y, test_loader.y)).max().item() + 1
-    )
-    study_name = args.study_name or f"{experiment_cfg.experiment_number}-{args.stage}"
-    args.storage.parent.mkdir(parents=True, exist_ok=True)
+    pl.seed_everything(args.seed, workers=True)
+    _configure_wandb(args.wandb_base_url)
+    _, (train_loader, val_loader, test_loader) = _build_loaders(experiment)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    backbones = _load_pretrained_backbones(experiment, device)
+    num_classes = int(torch.cat((train_loader.y, val_loader.y, test_loader.y)).max().item() + 1)
+
+    storage = f"sqlite:///{args.study_name}.db"
     study = optuna.create_study(
-        study_name=study_name,
-        storage=f"sqlite:///{args.storage.resolve()}",
+        study_name=args.study_name,
+        storage=storage,
         load_if_exists=True,
         direction="maximize",
         sampler=optuna.samplers.TPESampler(seed=args.seed),
-        pruner=optuna.pruners.MedianPruner(n_startup_trials=5),
+        pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=3),
     )
 
     def objective(trial: optuna.Trial) -> float:
+        run = wandb.init(
+            project=args.wandb_project,
+            name=f"{args.study_name}-trial-{trial.number}",
+            group=args.study_name,
+            tags=["optuna_hpo", args.experiment_number],
+            reinit=True,
+            config={"trial": trial.number},
+        )
         trial_seed = args.seed + trial.number
         set_seed(trial_seed)
-        train_loader.generator.manual_seed(trial_seed)
-        model = _make_model(
-            trial,
-            backbones,
-            train_loader,
-            num_classes,
-            ensemble_cfg.get("loss"),
-            args.stage,
-            args.epochs,
-        )
-        trainer = pl.Trainer(
-            max_epochs=args.epochs,
-            accelerator="auto",
-            devices=1,
-            logger=False,
-            enable_checkpointing=False,
-            enable_progress_bar=False,
-            callbacks=[EarlyStopping(monitor="val_loss", mode="min", patience=5)],
-            gradient_clip_val=ensemble_cfg.get("gradient_clip_val"),
-        )
-        trainer.fit(model, train_loader, val_loader)
-        score = trainer.callback_metrics.get("val_macro_recall")
-        if score is None:
-            raise RuntimeError("The stacked head did not log val_macro_recall.")
-        return float(score.detach().cpu())
+        try:
+            params = _suggest_head(trial, args.epochs)
+            run.config.update(params, allow_val_change=True)
+            trial_backbones = copy.deepcopy(backbones)
+            for model in trial_backbones:
+                model.requires_grad_(False)
+                model.eval()
+            counts = torch.bincount(train_loader.y, minlength=num_classes)
+            model = EnsembleHeadModule(trial_backbones, num_classes, params, counts)
+            train_loader.generator.manual_seed(trial_seed)
+            trainer = pl.Trainer(
+                max_epochs=args.epochs,
+                accelerator="auto",
+                devices=1,
+                logger=False,
+                enable_checkpointing=False,
+                enable_progress_bar=True,
+                callbacks=[
+                    EarlyStopping(monitor="val_loss", mode="min", patience=5),
+                    ReportValidationAcc(trial),
+                ],
+            )
+            trainer.fit(model, train_loader, val_loader)
+            score = float(trainer.callback_metrics["val_acc"].detach().cpu())
+            run.log({"val_acc": score, "trial": trial.number})
+            trial.set_user_attr("val_acc", score)
+            completed = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+            if not completed or score >= max(t.value for t in completed):
+                checkpoint_dir = ROOT / "checkpoints" / args.study_name
+                checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                torch.save({"state_dict": model.head.state_dict(), "params": params}, checkpoint_dir / "best_head.pt")
+                (checkpoint_dir / "best_head_params.json").write_text(json.dumps(params, indent=2))
+            return score
+        except optuna.exceptions.TrialPruned:
+            raise
+        except Exception:
+            raise
+        finally:
+            wandb.finish()
 
     study.optimize(objective, n_trials=args.n_trials)
-    result = {
-        "stage": args.stage,
-        "experiment": experiment_cfg.experiment_number,
+    print(json.dumps({
+        "study_name": args.study_name,
         "best_value": study.best_value,
         "best_params": study.best_trial.params,
-    }
-    output = args.storage.with_suffix(f".{args.stage}.json")
-    output.write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps(result, indent=2))
+    }, indent=2))
     return study
 
 
-def train_best(experiment_cfg: DictConfig, args: argparse.Namespace, study: optuna.Study):
-    best = study.best_trial.params
-    ensemble_cfg = experiment_cfg.ensemble
-    shape_map = {
-        "linear": (),
-        "narrow": (128,),
-        "baseline": (256,),
-        "wide": (512,),
-        "deep": (256, 128),
-        "wide_deep": (512, 256),
-    }
-    ensemble_cfg.head_widths = shape_map[best["head_shape"]]
-    ensemble_cfg.head_dropout = best["head_dropout"]
-    ensemble_cfg.feature_noise = best["feature_noise"]
-    ensemble_cfg.learning_rate = best["learning_rate"]
-    ensemble_cfg.weight_decay = best["weight_decay"]
-    ensemble_cfg.backbone_lr_scale = best.get("backbone_lr_scale", 0.0)
-    ensemble_cfg.unfreeze_epoch = args.epochs + 1 if args.stage == "head" else 0
-    from src.experiments.ensemble3models.train_head import run_training
+def replay_lr_schedule(run_path: str, base_url: str):
+    previous_url = os.environ.get("WANDB_BASE_URL")
+    _configure_wandb(base_url)
+    try:
+        api = wandb.Api()
+        run = api.run(run_path)
+        history = list(run.scan_history())
+        lr_key = next((key for key in (run.summary.keys() if hasattr(run.summary, "keys") else []) if "lr" in key.lower()), None)
+        if lr_key is None:
+            lr_key = next((key for row in history for key in row if "lr" in key.lower()), None)
+        total_epochs = int(run.summary.get("epoch", 0)) + 1
+        max_global_step = max(
+            (
+                int(row["trainer/global_step"])
+                for row in history
+                if row.get("trainer/global_step") is not None
+            ),
+            default=0,
+        )
+        lrs = []
+        for i, row in enumerate(history):
+            if lr_key not in row or row[lr_key] is None:
+                continue
+            raw_epoch = row.get("epoch")
+            if raw_epoch is None:
+                global_step = int(row.get("trainer/global_step", i))
+                epoch = min(
+                    total_epochs - 1,
+                    int(global_step * total_epochs / max(1, max_global_step + 1)),
+                )
+            else:
+                epoch = int(raw_epoch)
+            lrs.append((int(row.get("_step", i)), float(row[lr_key]), epoch))
+        if not lrs:
+            return {"milestones": [], "factor": 1.0, "epochs": total_epochs, "lr_key": lr_key, "drops": []}
+        epoch_lrs = {}
+        for step, lr, epoch in lrs:
+            epoch_lrs.setdefault(max(epoch, 0), lr)
+        ordered = sorted(epoch_lrs.items())
+        drops = []
+        factors = []
+        previous_epoch, previous_lr = ordered[0]
+        for epoch, lr in ordered[1:]:
+            if lr < previous_lr * 0.999:
+                factor = lr / previous_lr
+                drops.append({"epoch": epoch, "factor": factor})
+                factors.append(factor)
+            previous_epoch, previous_lr = epoch, lr
+        factor = float(torch.tensor(factors).median()) if factors else 1.0
+        milestones = [drop["epoch"] for drop in drops]
+        if len(drops) > max(3, total_epochs // 3):
+            return {
+                "scheduler": "cosine",
+                "milestones": [],
+                "factor": factor,
+                "epochs": total_epochs,
+                "lr_key": lr_key,
+                "drops": drops,
+            }
+        total_epochs = max(total_epochs, ordered[-1][0] + 1)
+        return {
+            "scheduler": "multistep",
+            "milestones": milestones,
+            "factor": factor,
+            "epochs": total_epochs,
+            "lr_key": lr_key,
+            "drops": drops,
+        }
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not fetch LR history for {run_path} from {base_url}. "
+            "Check WANDB_BASE_URL, WANDB_API_KEY, and host-specific W&B login."
+        ) from exc
+    finally:
+        if previous_url is not None:
+            _configure_wandb(previous_url)
 
-    run_training(experiment_cfg)
+
+def _merged_loaders(experiment: DictConfig, model_cfgs):
+    split_loaders = []
+    for model_cfg, entry in zip(model_cfgs, experiment.models):
+        source_path = entry.get("data_path", model_cfg.paths.data_dir)
+        model_cfg.paths.data_dir = str(source_path)
+        split_loaders.append(build_data(model_cfg, "spectral"))
+    train_loaders = [merge_loaders(loaders[0], loaders[1]) for loaders in split_loaders]
+    test_loaders = [loaders[2] for loaders in split_loaders]
+    train_val = SynchronizedEnsembleLoader(train_loaders, shuffle=True)
+    test = SynchronizedEnsembleLoader(test_loaders, shuffle=False)
+    return train_val, test
 
 
-def main():
+def retrain_bases(experiment: DictConfig, args: argparse.Namespace):
+    if args.base_wandb_run:
+        base_run_paths = tuple(args.base_wandb_run)
+    elif experiment.run_id == "experiment8-optimized-7":
+        base_run_paths = BASE_RUN_PATHS
+    else:
+        raise ValueError(
+            "For a custom --run-id, provide exactly three --base-wandb-run paths "
+            "for the original base-model runs."
+        )
+    if len(base_run_paths) != 3:
+        raise ValueError(
+            "Provide exactly three --base-wandb-run values, one for each base model."
+        )
+    replay = [
+        replay_lr_schedule(path, args.source_wandb_base_url)
+        for path in base_run_paths
+    ]
+    model_cfgs = [build_config(entry) for entry in experiment.models]
+    retrained_dirs = []
+    for i, (model_cfg, schedule) in enumerate(zip(model_cfgs, replay), start=1):
+        set_seed(args.seed + i - 1)
+        pl.seed_everything(args.seed + i - 1, workers=True)
+        source_path = experiment.models[i - 1].get("data_path", model_cfg.paths.data_dir)
+        model_cfg.paths.data_dir = str(source_path)
+        model, (train_loader, val_loader, test_loader) = build_spectral_training(model_cfg)
+        merged = merge_loaders(train_loader, val_loader)
+        if hasattr(merged, "y") and hasattr(merged, "g"):
+            model.set_class_counts(torch.bincount(merged.y.view(-1), minlength=model.num_classes))
+            model.global_mean.copy_(merged.g.mean(0))
+            model.global_std.copy_(merged.g.std(0).clamp_min(1e-6))
+
+        if schedule["milestones"]:
+            def configure_optimizers_with_replay(model=self):
+                optimizer = torch.optim.AdamW(model.parameters(), lr=model.learning_rate, weight_decay=model.weight_decay)
+                scheduler = torch.optim.lr_scheduler.MultiStepLR(
+                    optimizer,
+                    milestones=schedule["milestones"],
+                    gamma=schedule["factor"],
+                )
+                return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}
+            model.configure_optimizers = configure_optimizers_with_replay
+
+        checkpoint_dir = ROOT / "checkpoints" / f"{args.study_name}-model{i}"
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        logger = False
+        callbacks = [
+            ModelCheckpoint(dirpath=str(checkpoint_dir), filename="model-{epoch:02d}", save_last=True),
+            LearningRateMonitor(logging_interval="step"),
+        ]
+        trainer = pl.Trainer(
+            max_epochs=schedule["epochs"],
+            accelerator="auto",
+            devices=model_cfg.machine.devices,
+            precision=model_cfg.train.get("precision", "32-true"),
+            callbacks=callbacks,
+            logger=logger,
+            gradient_clip_val=model_cfg.train.gradient_clip_val,
+        )
+        trainer.fit(model, merged)
+        retrained_dirs.append(checkpoint_dir)
+    return retrained_dirs, replay
+
+
+def retrain_head_and_test(experiment: DictConfig, args: argparse.Namespace, study: optuna.Study, retrained_dirs, replay):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    backbones = []
+    for directory in retrained_dirs:
+        model_cfg = build_config(experiment.models[len(backbones)])
+        backbones.append(load_model(best_ckpt(directory), device, ConfigurableSpectralModel))
+    for model in backbones:
+        model.requires_grad_(False)
+        model.eval()
+
+    train_val, test_loader = _merged_loaders(experiment, [build_config(entry) for entry in experiment.models])
+    num_classes = int(torch.cat((train_val.y, test_loader.y)).max().item() + 1)
+    params = dict(study.best_trial.params)
+    params["epochs"] = args.epochs
+    params["head_dropout"] = float(params["head_dropout"])
+    params["weight_decay"] = float(params["weight_decay"])
+    params["learning_rate"] = float(params["learning_rate"])
+    if params["architecture"] == "mlp":
+        params["hidden_widths"] = tuple(
+            params.pop(key) for key in sorted(
+                (key for key in params if key.startswith("hidden_width_")),
+                key=lambda key: int(key.rsplit("_", 1)[1]),
+            )
+        )
+    else:
+        params["hidden_widths"] = ()
+    counts = torch.bincount(train_val.y, minlength=num_classes)
+    model = EnsembleHeadModule(
+        copy.deepcopy(backbones),
+        num_classes,
+        params,
+        counts,
+        use_validation_scheduler=False,
+    )
+
+    _configure_wandb(args.wandb_base_url)
+    checkpoint_dir = ROOT / "checkpoints" / f"{args.study_name}-final"
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    logger = WandbLogger(
+        project=args.wandb_project,
+        name=f"{args.study_name}-final-retrain",
+        group=args.study_name,
+        tags=["final_retrain", "test_eval", args.experiment_number],
+        reinit=True,
+        config={
+            "study_name": args.study_name,
+            "best_params": params,
+            "base_lr_replay": replay,
+        },
+    )
+    trainer = pl.Trainer(
+        max_epochs=args.epochs,
+        accelerator="auto",
+        devices=1,
+        callbacks=[
+            ModelCheckpoint(dirpath=str(checkpoint_dir), filename="final-head-{epoch:02d}", save_last=True),
+            LearningRateMonitor(logging_interval="step"),
+        ],
+        logger=logger,
+    )
+    try:
+        trainer.fit(model, train_val)
+        test_results = trainer.test(model, dataloaders=test_loader)
+        if test_results:
+            logger.log_metrics(test_results[0])
+        torch.save({"state_dict": model.head.state_dict(), "params": params}, checkpoint_dir / "final_ensemble_head.pt")
+        return test_results
+    finally:
+        wandb.finish()
+
+
+def main() -> None:
     args = _arguments()
-    experiment_cfg = _load_experiment(args)
-    study = tune(experiment_cfg, args)
-    if args.train_best:
-        train_best(experiment_cfg, args, study)
+    set_seed(args.seed)
+    experiment = _experiment(args)
+
+    if args.skip_hpo:
+        study = optuna.load_study(
+            study_name=args.study_name,
+            storage=f"sqlite:///{args.study_name}.db",
+        )
+        if not study.best_trial:
+            raise RuntimeError("Existing study has no completed trial.")
+    else:
+        study = tune(experiment, args)
+
+    retrained_dirs, replay = retrain_bases(experiment, args)
+    retrain_head_and_test(experiment, args, study, retrained_dirs, replay)
 
 
 if __name__ == "__main__":

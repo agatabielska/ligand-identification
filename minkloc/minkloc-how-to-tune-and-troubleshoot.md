@@ -36,9 +36,8 @@ The repository is mounted at `/app`; datasets are mounted according to
 This project uses W&B hosted by CoreWeave Forge. Inside the container:
 
 ```bash
-export WANDB_BASE_URL=https://forge.coreweave.com/wandb
-export WANDB_API_KEY='<your Forge W&B API key>'
-wandb login --relogin --host https://forge.coreweave.com/wandb
+export WANDB_API_KEY='<your W&B API key>'
+wandb login --relogin
 wandb status
 ```
 
