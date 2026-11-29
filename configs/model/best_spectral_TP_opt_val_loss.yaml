@@ -1,0 +1,27 @@
+type: spectral
+
+n_shells: 5
+lmax: 7
+r_max: 1.4870438346106742
+n_channels: 2
+n_mix: 16
+pow_mode: diag
+gram: density
+triples: nonzero
+bispec_lmax: 6
+reflection_equivariant: false
+norm: batch
+in_bn: false
+use_globals: all
+glob_dim: 32
+glob_noise: 0.056232966290417824
+widths: [256, 128]
+head_dropout: 0.019776257501233727
+feat_dropout: 0.21099752444422476
+point_dropout: 0.15821294435358718
+density_noise: 0.2575625878174422
+clean_probability: 0.2358084096447358
+label_smoothing: 0.003891351829608917
+learning_rate: 0.0008657727719443728
+weight_decay: 0.08518805136105521
+warmup_frac: 0.1314819037514549
