@@ -126,7 +126,26 @@ metrics for every epoch, including accuracy, top-k accuracy, recall,
 precision, F1, losses, metadata, and model artifacts. Runs are grouped by
 dataset and stage.
 
-## 6. Resume after interruption
+## 6. Export final-model test predictions
+
+The six final checkpoints are evaluated inside the Docker container. The
+accuracy-selected checkpoint archives are under `accuracy-optimized/`; the
+loss-selected archives are under `loss-optimized/`. Each archive contains a
+`final.pt` state dict.
+From `/app/scripts`, run:
+
+```bash
+python evaluate_final_models.py
+```
+
+The script writes one CSV per objective and dataset to `/app/predictions/`.
+Each CSV has the columns `sample_identifier`, `true_class`,
+`predicted_class`, `model_certainty` (the predicted class's softmax
+probability), and `true_class_rank` (1-based rank of the true class).
+Override paths with `--data-root`, `--accuracy-checkpoints-dir`,
+`--loss-checkpoints-dir`, `--loss-metadata`, or `--output-dir` if needed.
+
+## 7. Resume after interruption
 
 Rerun the same command:
 
@@ -142,7 +161,7 @@ trials. The summary is updated after each dataset.
 Do not delete `logs/hpo/optuna.db` or `best_hyperparameters.json` if you want
 to resume.
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 ### `python: can't open file 'scripts/tune_and_train_sparse.py'`
 
