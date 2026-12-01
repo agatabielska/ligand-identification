@@ -87,7 +87,14 @@ class SynchronizedEnsembleLoader:
             raise ValueError("Ensemble data sources must have identical label ordering.")
         self.y = labels
         self.batch_size = loaders[0].batch_size
-        self.device = loaders[0].device
+        self.loader_devices = [
+            getattr(loader, "device", loader.x.device) for loader in loaders
+        ]
+        self.loader_on_gpu = [
+            getattr(loader, "on_gpu", loader.x.device.type == "cuda")
+            for loader in loaders
+        ]
+        self.device = self.loader_devices[0]
         self.generator = torch.Generator(device="cpu")
         self.generator.manual_seed(seed)
 
@@ -95,19 +102,21 @@ class SynchronizedEnsembleLoader:
         return (len(self.y) + self.batch_size - 1) // self.batch_size
 
     def __iter__(self):
-        index_device = self.device if self.loaders[0].on_gpu else "cpu"
+        index_device = self.device if self.loader_on_gpu[0] else "cpu"
         indices = torch.randperm(len(self.y), generator=self.generator) if self.shuffle else torch.arange(len(self.y))
         if index_device != "cpu":
             indices = indices.to(index_device)
         for start in range(0, len(self.y), self.batch_size):
             batch_indices = indices[start : start + self.batch_size]
             sources = []
-            for loader in self.loaders:
+            for loader, device, on_gpu in zip(
+                self.loaders, self.loader_devices, self.loader_on_gpu
+            ):
                 x = loader.x[batch_indices]
                 g = loader.g[batch_indices] if loader.g is not None else None
-                if not loader.on_gpu:
-                    x = x.to(loader.device, non_blocking=True)
-                    g = g.to(loader.device, non_blocking=True) if g is not None else None
+                if not on_gpu:
+                    x = x.to(device, non_blocking=True)
+                    g = g.to(device, non_blocking=True) if g is not None else None
                 sources.append((x, g))
             yield tuple(sources), self.y[batch_indices].to(self.device)
 

@@ -73,6 +73,25 @@ Check available configuration values:
 uv run -m src.scripts.train --help
 ```
 
+## Final ensemble retraining
+
+To finalize trial 79 from `optimize_head_ensemble_trial_01.db`, use its best
+parameters and the already retrained base checkpoints:
+
+```bash
+uv run python -m src.experiments.ensemble3models.optuna_tune \
+  --skip-hpo --skip-base-retrain \
+  --study-name optimize_head_ensemble_trial_01 \
+  --base-checkpoint-prefix optimize_head_ensemble \
+  --wandb-project head-optim
+```
+
+The final head trains on combined train+validation data without a validation
+loader, then evaluates the test set once. The final W&B run logs `test_acc`,
+`test_brier_score`, `test_loss`, `test_macro_recall`, `test_mean_rank`, and
+`top10_acc`; the completed base-model retrain runs are already logged
+separately. Ensure `WANDB_API_KEY` is set before running.
+
 ## Point-count experiment
 
 Compares 2k / 4k / 10k / 25k points per blob, with global features

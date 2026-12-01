@@ -192,6 +192,8 @@ class EnsembleHeadModule(pl.LightningModule):
             weight=class_weights,
             label_smoothing=float(params["label_smoothing"]),
         )
+        self._test_logits: list[torch.Tensor] = []
+        self._test_targets: list[torch.Tensor] = []
 
     def forward(self, batch):
         sources, _ = batch
@@ -221,7 +223,53 @@ class EnsembleHeadModule(pl.LightningModule):
         return self._step(batch, "val")
 
     def test_step(self, batch, batch_idx):
-        return self._step(batch, "test")
+        _, y = batch
+        y = y.view(-1)
+        logits = self(batch)
+        loss = self.loss_fn(logits, y)
+        self._test_logits.append(logits.detach().float().cpu())
+        self._test_targets.append(y.detach().cpu())
+        return loss
+
+    def on_test_epoch_start(self):
+        self._test_logits.clear()
+        self._test_targets.clear()
+
+    def on_test_epoch_end(self):
+        if not self._test_logits:
+            raise RuntimeError("Cannot compute final test metrics: the test loader is empty.")
+
+        logits = torch.cat(self._test_logits).to(self.device)
+        targets = torch.cat(self._test_targets).to(self.device)
+        predictions = logits.argmax(dim=1)
+        probabilities = torch.softmax(logits, dim=1)
+        class_counts = torch.bincount(targets, minlength=self.num_classes)
+        correct_counts = torch.bincount(
+            targets[predictions == targets], minlength=self.num_classes
+        )
+        class_recall = correct_counts.float() / class_counts.clamp_min(1)
+        ranks = (
+            logits.argsort(dim=1, descending=True) == targets.unsqueeze(1)
+        ).to(torch.int64).argmax(dim=1) + 1
+        top_k = min(10, self.num_classes)
+        top10_correct = (
+            logits.topk(top_k, dim=1).indices == targets.unsqueeze(1)
+        ).any(dim=1)
+        brier_score = (
+            probabilities - nn.functional.one_hot(targets, self.num_classes).float()
+        ).square().sum(dim=1).mean()
+        metrics = {
+            "test_loss": self.loss_fn(logits, targets),
+            "test_acc": (predictions == targets).float().mean(),
+            "test_brier_score": brier_score,
+            "test_macro_recall": class_recall.mean(),
+            "test_mean_rank": ranks.float().mean(),
+            "top10_acc": top10_correct.float().mean(),
+        }
+        for name, value in metrics.items():
+            self.log(name, value, on_step=False, on_epoch=True, sync_dist=True)
+        self._test_logits.clear()
+        self._test_targets.clear()
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(
@@ -281,6 +329,16 @@ def _arguments() -> argparse.Namespace:
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--skip-hpo", action="store_true")
+    parser.add_argument(
+        "--skip-base-retrain",
+        action="store_true",
+        help="reuse the newest last-epoch base checkpoints instead of retraining them",
+    )
+    parser.add_argument(
+        "--base-checkpoint-prefix",
+        default=None,
+        help="checkpoint directory prefix (defaults to --study-name)",
+    )
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument(
         "--experiment-number",
@@ -544,7 +602,7 @@ def _merged_loaders(experiment: DictConfig, model_cfgs):
     return train_val, test
 
 
-def retrain_bases(experiment: DictConfig, args: argparse.Namespace):
+def _base_run_paths(experiment: DictConfig, args: argparse.Namespace) -> tuple[str, ...]:
     if args.base_wandb_run:
         base_run_paths = tuple(args.base_wandb_run)
     elif experiment.run_id == "experiment8-optimized-7":
@@ -558,12 +616,34 @@ def retrain_bases(experiment: DictConfig, args: argparse.Namespace):
         raise ValueError(
             "Provide exactly three --base-wandb-run values, one for each base model."
         )
+    return base_run_paths
+
+
+def _existing_base_checkpoints(args: argparse.Namespace) -> list[Path]:
+    checkpoints = []
+    prefix = args.base_checkpoint_prefix or args.study_name
+    for i in range(1, 4):
+        checkpoint_dir = ROOT / "checkpoints" / f"{prefix}-model{i}"
+        candidates = list(checkpoint_dir.glob("last*.ckpt"))
+        if not candidates:
+            raise FileNotFoundError(
+                f"No last-epoch checkpoint found in {checkpoint_dir}; "
+                "remove --skip-base-retrain to train the base models."
+            )
+        checkpoints.append(max(candidates, key=lambda path: path.stat().st_mtime))
+    return checkpoints
+
+
+def retrain_bases(experiment: DictConfig, args: argparse.Namespace):
+    base_run_paths = _base_run_paths(experiment, args)
     replay = [
         replay_lr_schedule(path, args.source_wandb_base_url)
         for path in base_run_paths
     ]
+    _configure_wandb(args.wandb_base_url)
     model_cfgs = [build_config(entry) for entry in experiment.models]
-    retrained_dirs = []
+    retrained_checkpoints = []
+    checkpoint_prefix = args.base_checkpoint_prefix or args.study_name
     for i, (model_cfg, schedule) in enumerate(zip(model_cfgs, replay), start=1):
         set_seed(args.seed + i - 1)
         pl.seed_everything(args.seed + i - 1, workers=True)
@@ -587,53 +667,118 @@ def retrain_bases(experiment: DictConfig, args: argparse.Namespace):
                 return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}
             model.configure_optimizers = configure_optimizers_with_replay
 
-        checkpoint_dir = ROOT / "checkpoints" / f"{args.study_name}-model{i}"
+        checkpoint_dir = ROOT / "checkpoints" / f"{checkpoint_prefix}-model{i}"
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        logger = False
-        callbacks = [
-            ModelCheckpoint(dirpath=str(checkpoint_dir), filename="model-{epoch:02d}", save_last=True),
-            LearningRateMonitor(logging_interval="step"),
-        ]
-        trainer = pl.Trainer(
-            max_epochs=schedule["epochs"],
-            accelerator="auto",
-            devices=model_cfg.machine.devices,
-            precision=model_cfg.train.get("precision", "32-true"),
-            callbacks=callbacks,
-            logger=logger,
-            gradient_clip_val=model_cfg.train.gradient_clip_val,
+        checkpoint_callback = ModelCheckpoint(
+            dirpath=str(checkpoint_dir),
+            filename="model-{epoch:02d}",
+            save_top_k=0,
+            save_last=True,
         )
-        trainer.fit(model, merged)
-        retrained_dirs.append(checkpoint_dir)
-    return retrained_dirs, replay
+        logger = WandbLogger(
+            project=args.wandb_project,
+            name=f"{args.study_name}-base-model{i}",
+            group=args.study_name,
+            job_type="base_retrain",
+            tags=["final_retrain", "base_model", f"model{i}", args.experiment_number],
+            reinit=True,
+            config={
+                "study_name": args.study_name,
+                "experiment_number": args.experiment_number,
+                "base_model_index": i,
+                "source_run": base_run_paths[i - 1],
+                "lr_replay": schedule,
+                "model_config": OmegaConf.to_container(model_cfg, resolve=True),
+            },
+        )
+        try:
+            trainer = pl.Trainer(
+                max_epochs=schedule["epochs"],
+                accelerator="auto",
+                devices=model_cfg.machine.devices,
+                precision=model_cfg.train.get("precision", "32-true"),
+                callbacks=[
+                    checkpoint_callback,
+                    LearningRateMonitor(logging_interval="step"),
+                ],
+                logger=logger,
+                gradient_clip_val=model_cfg.train.gradient_clip_val,
+            )
+            trainer.fit(model, merged)
+        finally:
+            logger.experiment.finish()
+        checkpoint_path = Path(checkpoint_callback.last_model_path)
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(
+                f"Base model {i} did not save its final checkpoint: {checkpoint_path}"
+            )
+        retrained_checkpoints.append(checkpoint_path)
+    return retrained_checkpoints, replay
 
 
-def retrain_head_and_test(experiment: DictConfig, args: argparse.Namespace, study: optuna.Study, retrained_dirs, replay):
+def _final_head_params(study: optuna.Study, epochs: int) -> dict:
+    best_trial = study.best_trial
+    params = dict(best_trial.params)
+    required_params = {
+        "architecture",
+        "head_dropout",
+        "weight_decay",
+        "normalization",
+        "activation",
+        "learning_rate",
+        "scheduler",
+        "fusion_temperature",
+        "base_logit_scale",
+        "feature_noise",
+        "class_weighting",
+        "label_smoothing",
+    }
+    missing_params = sorted(required_params.difference(params))
+    if missing_params:
+        raise ValueError(
+            f"Optuna study {study.study_name!r} best trial {best_trial.number} "
+            f"is missing final-head parameters: {', '.join(missing_params)}. "
+            "Use the study that produced the tuned ensemble-head trial."
+        )
+    if params["architecture"] == "mlp":
+        if "n_hidden_layers" not in params:
+            raise ValueError(
+                f"Optuna study {study.study_name!r} best trial {best_trial.number} "
+                "is missing n_hidden_layers for its MLP head."
+            )
+        width_keys = sorted(
+            (key for key in params if key.startswith("hidden_width_")),
+            key=lambda key: int(key.rsplit("_", 1)[1]),
+        )
+        if len(width_keys) != int(params["n_hidden_layers"]):
+            raise ValueError(
+                f"Optuna study {study.study_name!r} best trial {best_trial.number} "
+                "has an incomplete set of MLP hidden widths."
+            )
+        params["hidden_widths"] = tuple(params.pop(key) for key in width_keys)
+    else:
+        params["hidden_widths"] = ()
+    params["epochs"] = epochs
+    for key in ("head_dropout", "weight_decay", "learning_rate"):
+        params[key] = float(params[key])
+    return params
+
+
+def retrain_head_and_test(experiment: DictConfig, args: argparse.Namespace, study: optuna.Study, retrained_checkpoints, replay):
+    best_trial = study.best_trial
+    params = _final_head_params(study, args.epochs)
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     backbones = []
-    for directory in retrained_dirs:
+    for checkpoint_path in retrained_checkpoints:
         model_cfg = build_config(experiment.models[len(backbones)])
-        backbones.append(load_model(best_ckpt(directory), device, ConfigurableSpectralModel))
+        backbones.append(load_model(checkpoint_path, device, ConfigurableSpectralModel))
     for model in backbones:
         model.requires_grad_(False)
         model.eval()
 
     train_val, test_loader = _merged_loaders(experiment, [build_config(entry) for entry in experiment.models])
     num_classes = int(torch.cat((train_val.y, test_loader.y)).max().item() + 1)
-    params = dict(study.best_trial.params)
-    params["epochs"] = args.epochs
-    params["head_dropout"] = float(params["head_dropout"])
-    params["weight_decay"] = float(params["weight_decay"])
-    params["learning_rate"] = float(params["learning_rate"])
-    if params["architecture"] == "mlp":
-        params["hidden_widths"] = tuple(
-            params.pop(key) for key in sorted(
-                (key for key in params if key.startswith("hidden_width_")),
-                key=lambda key: int(key.rsplit("_", 1)[1]),
-            )
-        )
-    else:
-        params["hidden_widths"] = ()
     counts = torch.bincount(train_val.y, minlength=num_classes)
     model = EnsembleHeadModule(
         copy.deepcopy(backbones),
@@ -654,6 +799,7 @@ def retrain_head_and_test(experiment: DictConfig, args: argparse.Namespace, stud
         reinit=True,
         config={
             "study_name": args.study_name,
+            "best_trial_number": best_trial.number,
             "best_params": params,
             "base_lr_replay": replay,
         },
@@ -694,8 +840,12 @@ def main() -> None:
     else:
         study = tune(experiment, args)
 
-    retrained_dirs, replay = retrain_bases(experiment, args)
-    retrain_head_and_test(experiment, args, study, retrained_dirs, replay)
+    if args.skip_base_retrain:
+        retrained_checkpoints = _existing_base_checkpoints(args)
+        replay = []
+    else:
+        retrained_checkpoints, replay = retrain_bases(experiment, args)
+    retrain_head_and_test(experiment, args, study, retrained_checkpoints, replay)
 
 
 if __name__ == "__main__":
