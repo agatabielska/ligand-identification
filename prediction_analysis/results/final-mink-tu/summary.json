@@ -1,0 +1,23 @@
+{
+  "prediction_file": "final-mink-tu.csv",
+  "sample_count": 13172,
+  "class_count": 91,
+  "correct_count": 8828,
+  "incorrect_count": 4344,
+  "accuracy": 0.6702095353780747,
+  "macro_precision": 0.40639270565476937,
+  "macro_recall": 0.37404840360211294,
+  "macro_f1": 0.36669496086009173,
+  "mean_confidence": 0.8351813636962273,
+  "mean_confidence_when_correct": 0.9116416136904247,
+  "mean_confidence_when_wrong": 0.6797966751721078,
+  "expected_calibration_error_10_bins": 0.1649718283181526,
+  "mean_true_class_rank": 4.255390221682356,
+  "median_true_class_rank": 1.0,
+  "true_class_rank_at_most_1": 0.6702095353780747,
+  "true_class_rank_at_most_3": 0.8319921044640146,
+  "true_class_rank_at_most_5": 0.8793653203765563,
+  "true_class_rank_at_most_10": 0.9233221986030975,
+  "most_common_predicted_class": "NAG",
+  "most_common_true_class": "NAG"
+}

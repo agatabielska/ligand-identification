@@ -1,0 +1,23 @@
+{
+  "prediction_file": "final-mink-tp-loss.csv",
+  "sample_count": 13172,
+  "class_count": 91,
+  "correct_count": 8697,
+  "incorrect_count": 4475,
+  "accuracy": 0.6602641967810507,
+  "macro_precision": 0.4418357638228308,
+  "macro_recall": 0.3848930433112236,
+  "macro_f1": 0.38038167543712836,
+  "mean_confidence": 0.8284813899432603,
+  "mean_confidence_when_correct": 0.902664598986049,
+  "mean_confidence_when_wrong": 0.6843090169722807,
+  "expected_calibration_error_10_bins": 0.168360016335027,
+  "mean_true_class_rank": 3.8490737928940177,
+  "median_true_class_rank": 1.0,
+  "true_class_rank_at_most_1": 0.6602641967810507,
+  "true_class_rank_at_most_3": 0.8402672335256605,
+  "true_class_rank_at_most_5": 0.8991041603401154,
+  "true_class_rank_at_most_10": 0.9378985727300334,
+  "most_common_predicted_class": "NAG",
+  "most_common_true_class": "NAG"
+}
