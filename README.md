@@ -73,24 +73,109 @@ Check available configuration values:
 uv run -m src.scripts.train --help
 ```
 
-## Final ensemble retraining
+## Train the three-model ensemble
 
-To finalize trial 79 from `optimize_head_ensemble_trial_01.db`, use its best
-parameters and the already retrained base checkpoints:
+The ensemble experiment runner trains the three backbone models defined by an
+experiment entry. Check the `data_path` values in the YAML first and make sure
+all referenced datasets are prepared. The primary `config.yaml` defines
+`experiment1` through `experiment21`; `2nd_config.yaml` defines
+`experiment8` through `experiment16`.
+
+Rerun every experiment in the primary config with a distinct run ID:
+
+```bash
+for n in $(seq 1 21); do
+  experiment="experiment${n}"
+  uv run python -m src.experiments.ensemble3models.train_3_models \
+    --experiment-number "$experiment" \
+    --run-id "${experiment}-redo-config"
+done
+```
+
+Run all experiments in the second config the same way, selecting it with
+Hydra's `--config-name` option:
+
+```bash
+for n in $(seq 8 16); do
+  experiment="experiment${n}"
+  uv run python -m src.experiments.ensemble3models.train_3_models \
+    --config-name=2nd_config \
+    --experiment-number "$experiment" \
+    --run-id "${experiment}-redo-2nd-config"
+done
+```
+
+Each iteration trains all three models. The run IDs keep the resulting W&B runs
+and checkpoints from the two configs separate; use a new suffix if you need to
+repeat these sweeps without reusing their output directories.
+
+The Optuna head tuner currently reads `config.yaml` and defaults to
+`experiment8`. Before starting, make sure its three backbone checkpoints are
+available under `checkpoints/<run-id>-model1`, `model2`, and `model3`; the
+default run ID is `experiment8-optimized-7`. To start a new 50-trial head
+search for that ensemble:
 
 ```bash
 uv run python -m src.experiments.ensemble3models.optuna_tune \
-  --skip-hpo --skip-base-retrain \
-  --study-name optimize_head_ensemble_trial_01 \
-  --base-checkpoint-prefix optimize_head_ensemble \
+  --n-trials 50 \
+  --study-name optimize_head_ensemble \
+  --objective accuracy \
+  --experiment-number experiment8 \
+  --run-id experiment8-optimized-7 \
   --wandb-project head-optim
 ```
 
-The final head trains on combined train+validation data without a validation
-loader, then evaluates the test set once. The final W&B run logs `test_acc`,
+Choose `--objective accuracy` to maximize validation accuracy (the default), or
+`--objective loss` to minimize validation loss. The choice controls Optuna's
+study direction, pruning, early stopping, and best-trial selection. A study
+database keeps its original direction, so use a different `--study-name` when
+switching objectives.
+
+This command saves/continues the Optuna study in
+`optimize_head_ensemble.db`, then retrains the base models and final head.
+It requires W&B access (`WANDB_API_KEY`) for head and base-model runs. Use a
+new study name for a fresh search; Optuna resumes an existing study with the
+same name.
+
+Optuna trial, base retrain, and final retrain W&B runs are tagged with
+`hpo-trial-<number>`, `objective-accuracy` or `objective-loss`, and
+`study-<study-name>`. Each HPO trial run gets its own trial-number tag; the
+base-model and final retrain runs use the selected best trial's number, so they
+can be filtered together.
+
+## Final ensemble retraining
+
+To finalize trial 79 from `optimize_head_ensemble_trial_01.db`, keep
+`--skip-hpo` so the tuned head parameters are loaded, but do not skip base
+retraining. Put the database file in the repository root (database files are
+Git-ignored):
+
+```bash
+uv run python -m src.experiments.ensemble3models.optuna_tune \
+  --skip-hpo \
+  --study-name optimize_head_ensemble_trial_01 \
+  --objective accuracy \
+  --base-checkpoint-prefix optimize_head_ensemble_trial_01-final-bases \
+  --wandb-project head-optim
+```
+
+Match `--objective` to the direction used to create the study database.
+
+Without `--skip-base-retrain`, all three base models are initialized from
+scratch and trained on combined train+validation data. Their epoch counts are
+selected from the epoch with the highest `val_acc` in each original base
+model's W&B history; the corresponding learning-rate schedule is replayed up to
+that epoch. The final head also trains on combined train+validation data
+without a validation loader. Its epoch count comes from the best epoch recorded
+in the selected Optuna trial's per-epoch validation values. Both training
+stages then evaluate the test set without using it for model selection.
+
+The base retrain requires W&B access to the original runs and their validation
+histories. The head study must contain per-epoch intermediate values (as the
+trial 79 study does); otherwise the command reports that head tuning must be
+rerun to record the best epoch. The final W&B run logs `test_acc`,
 `test_brier_score`, `test_loss`, `test_macro_recall`, `test_mean_rank`, and
-`top10_acc`; the completed base-model retrain runs are already logged
-separately. Ensure `WANDB_API_KEY` is set before running.
+`top10_acc`. Ensure `WANDB_API_KEY` is set before running.
 
 ## Point-count experiment
 

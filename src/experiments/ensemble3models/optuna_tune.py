@@ -298,15 +298,27 @@ class EnsembleHeadModule(pl.LightningModule):
         }
 
 
-class ReportValidationAcc(pl.Callback):
-    def __init__(self, trial: optuna.Trial) -> None:
+class ReportValidationMetric(pl.Callback):
+    def __init__(self, trial: optuna.Trial, metric: str, direction: str) -> None:
         super().__init__()
         self.trial = trial
+        self.metric = metric
+        self.direction = direction
+        self.best_value = -math.inf if direction == "maximize" else math.inf
+        self.best_epoch: int | None = None
 
     def on_validation_end(self, trainer, pl_module):
-        value = trainer.callback_metrics.get("val_acc")
+        value = trainer.callback_metrics.get(self.metric)
         if value is not None:
             trial_value = float(value.detach().cpu())
+            is_better = (
+                trial_value > self.best_value
+                if self.direction == "maximize"
+                else trial_value < self.best_value
+            )
+            if is_better:
+                self.best_value = trial_value
+                self.best_epoch = trainer.current_epoch
             self.trial.report(trial_value, step=trainer.current_epoch)
             if self.trial.should_prune():
                 raise optuna.exceptions.TrialPruned()
@@ -316,6 +328,12 @@ def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--n-trials", type=int, default=50)
     parser.add_argument("--study-name", default="optimize_head_ensemble")
+    parser.add_argument(
+        "--objective",
+        choices=("accuracy", "loss"),
+        default="accuracy",
+        help="maximize validation accuracy or minimize validation loss",
+    )
     parser.add_argument("--wandb-project", default="ligand-identification-ensemble-experiment8")
     parser.add_argument(
         "--wandb-base-url",
@@ -358,6 +376,16 @@ def _arguments() -> argparse.Namespace:
         help="Original W&B run path for each base model (repeat exactly 3 times)",
     )
     return parser.parse_args()
+
+
+def _wandb_tags(args: argparse.Namespace, trial_number: int, *run_tags: str) -> list[str]:
+    return [
+        *run_tags,
+        args.experiment_number,
+        f"hpo-trial-{trial_number}",
+        f"objective-{args.objective}",
+        f"study-{args.study_name}",
+    ]
 
 
 def _experiment(args: argparse.Namespace | None = None) -> DictConfig:
@@ -441,24 +469,37 @@ def tune(experiment: DictConfig, args: argparse.Namespace) -> optuna.Study:
     backbones = _load_pretrained_backbones(experiment, device)
     num_classes = int(torch.cat((train_loader.y, val_loader.y, test_loader.y)).max().item() + 1)
 
+    metric, direction = {
+        "accuracy": ("val_acc", "maximize"),
+        "loss": ("val_loss", "minimize"),
+    }[args.objective]
     storage = f"sqlite:///{args.study_name}.db"
     study = optuna.create_study(
         study_name=args.study_name,
         storage=storage,
         load_if_exists=True,
-        direction="maximize",
+        direction=direction,
         sampler=optuna.samplers.TPESampler(seed=args.seed),
         pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=3),
     )
+    if study.direction.name.lower() != direction:
+        raise ValueError(
+            f"Study {args.study_name!r} already optimizes {study.direction.name.lower()}; "
+            f"use a different --study-name for the {args.objective} objective."
+        )
 
     def objective(trial: optuna.Trial) -> float:
         run = wandb.init(
             project=args.wandb_project,
             name=f"{args.study_name}-trial-{trial.number}",
             group=args.study_name,
-            tags=["optuna_hpo", args.experiment_number],
+            tags=_wandb_tags(args, trial.number, "optuna_hpo"),
             reinit=True,
-            config={"trial": trial.number},
+            config={
+                "trial": trial.number,
+                "objective": args.objective,
+                "study_name": args.study_name,
+            },
         )
         trial_seed = args.seed + trial.number
         set_seed(trial_seed)
@@ -472,6 +513,7 @@ def tune(experiment: DictConfig, args: argparse.Namespace) -> optuna.Study:
             counts = torch.bincount(train_loader.y, minlength=num_classes)
             model = EnsembleHeadModule(trial_backbones, num_classes, params, counts)
             train_loader.generator.manual_seed(trial_seed)
+            metric_reporter = ReportValidationMetric(trial, metric, direction)
             trainer = pl.Trainer(
                 max_epochs=args.epochs,
                 accelerator="auto",
@@ -480,20 +522,57 @@ def tune(experiment: DictConfig, args: argparse.Namespace) -> optuna.Study:
                 enable_checkpointing=False,
                 enable_progress_bar=True,
                 callbacks=[
-                    EarlyStopping(monitor="val_loss", mode="min", patience=5),
-                    ReportValidationAcc(trial),
+                    EarlyStopping(
+                        monitor=metric,
+                        mode="min" if direction == "minimize" else "max",
+                        patience=5,
+                    ),
+                    metric_reporter,
                 ],
             )
             trainer.fit(model, train_loader, val_loader)
-            score = float(trainer.callback_metrics["val_acc"].detach().cpu())
-            run.log({"val_acc": score, "trial": trial.number})
-            trial.set_user_attr("val_acc", score)
+            if metric_reporter.best_epoch is None:
+                raise RuntimeError(f"Training did not report {metric} for any validation epoch.")
+            validation_metrics = {
+                name: float(trainer.callback_metrics[name].detach().cpu())
+                for name in ("val_acc", "val_loss")
+                if name in trainer.callback_metrics
+            }
+            score = metric_reporter.best_value
+            best_epochs = metric_reporter.best_epoch + 1
+            run.log(
+                {
+                    **validation_metrics,
+                    f"best_{metric}": score,
+                    "best_epochs": best_epochs,
+                    "objective_value": score,
+                    "trial": trial.number,
+                }
+            )
+            trial.set_user_attr(metric, score)
+            trial.set_user_attr("best_epochs", best_epochs)
             completed = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
-            if not completed or score >= max(t.value for t in completed):
+            best_completed = (
+                min((t.value for t in completed), default=None)
+                if direction == "minimize"
+                else max((t.value for t in completed), default=None)
+            )
+            is_best = best_completed is None or (
+                score <= best_completed
+                if direction == "minimize"
+                else score >= best_completed
+            )
+            if is_best:
                 checkpoint_dir = ROOT / "checkpoints" / args.study_name
                 checkpoint_dir.mkdir(parents=True, exist_ok=True)
-                torch.save({"state_dict": model.head.state_dict(), "params": params}, checkpoint_dir / "best_head.pt")
-                (checkpoint_dir / "best_head_params.json").write_text(json.dumps(params, indent=2))
+                best_params = {**params, "epochs": best_epochs}
+                torch.save(
+                    {"state_dict": model.head.state_dict(), "params": best_params},
+                    checkpoint_dir / "best_head.pt",
+                )
+                (checkpoint_dir / "best_head_params.json").write_text(
+                    json.dumps(best_params, indent=2)
+                )
             return score
         except optuna.exceptions.TrialPruned:
             raise
@@ -511,6 +590,56 @@ def tune(experiment: DictConfig, args: argparse.Namespace) -> optuna.Study:
     return study
 
 
+def _best_validation_epoch(
+    history: list[dict], total_epochs: int, max_global_step: int
+) -> tuple[int, float]:
+    candidates = []
+    for index, row in enumerate(history):
+        value = row.get("val_acc")
+        if value is None:
+            continue
+        value = float(value)
+        if not math.isfinite(value):
+            continue
+        raw_epoch = row.get("epoch")
+        if raw_epoch is None:
+            raw_global_step = row.get("trainer/global_step")
+            if raw_global_step is None:
+                continue
+            epoch = min(
+                total_epochs - 1,
+                int(int(raw_global_step) * total_epochs / max(1, max_global_step + 1)),
+            )
+        else:
+            epoch = int(raw_epoch)
+        if 0 <= epoch < total_epochs:
+            candidates.append((epoch, value))
+    if not candidates:
+        raise ValueError("W&B history contains no epoch-indexed val_acc values.")
+    return max(candidates, key=lambda candidate: candidate[1])
+
+
+def _best_head_epochs(trial: optuna.trial.FrozenTrial, direction: str) -> int:
+    stored_epochs = trial.user_attrs.get("best_epochs")
+    if stored_epochs is not None:
+        if int(stored_epochs) < 1:
+            raise ValueError(f"Trial {trial.number} has invalid best_epochs={stored_epochs}.")
+        return int(stored_epochs)
+
+    intermediate_values = trial.intermediate_values
+    if not intermediate_values:
+        raise ValueError(
+            f"Best trial {trial.number} has no per-epoch validation values in the study DB; "
+            "rerun head tuning to record its best epoch."
+        )
+    best_step, _ = (
+        min(intermediate_values.items(), key=lambda item: item[1])
+        if direction == "minimize"
+        else max(intermediate_values.items(), key=lambda item: item[1])
+    )
+    return int(best_step) + 1
+
+
 def replay_lr_schedule(run_path: str, base_url: str):
     previous_url = os.environ.get("WANDB_BASE_URL")
     _configure_wandb(base_url)
@@ -518,10 +647,12 @@ def replay_lr_schedule(run_path: str, base_url: str):
         api = wandb.Api()
         run = api.run(run_path)
         history = list(run.scan_history())
-        lr_key = next((key for key in (run.summary.keys() if hasattr(run.summary, "keys") else []) if "lr" in key.lower()), None)
-        if lr_key is None:
-            lr_key = next((key for row in history for key in row if "lr" in key.lower()), None)
-        total_epochs = int(run.summary.get("epoch", 0)) + 1
+        summary_epoch = run.summary.get("epoch")
+        total_epochs = int(summary_epoch) + 1 if summary_epoch is not None else 1
+        history_epochs = [
+            int(row["epoch"]) for row in history if row.get("epoch") is not None
+        ]
+        total_epochs = max(total_epochs, max(history_epochs, default=0) + 1)
         max_global_step = max(
             (
                 int(row["trainer/global_step"])
@@ -530,9 +661,17 @@ def replay_lr_schedule(run_path: str, base_url: str):
             ),
             default=0,
         )
+        best_epoch, best_val_acc = _best_validation_epoch(
+            history, total_epochs, max_global_step
+        )
+        training_epochs = best_epoch + 1
+        summary_keys = run.summary.keys() if hasattr(run.summary, "keys") else []
+        lr_key = next((key for key in summary_keys if "lr" in key.lower()), None)
+        if lr_key is None:
+            lr_key = next((key for row in history for key in row if "lr" in key.lower()), None)
         lrs = []
         for i, row in enumerate(history):
-            if lr_key not in row or row[lr_key] is None:
+            if lr_key is None or lr_key not in row or row[lr_key] is None:
                 continue
             raw_epoch = row.get("epoch")
             if raw_epoch is None:
@@ -543,9 +682,19 @@ def replay_lr_schedule(run_path: str, base_url: str):
                 )
             else:
                 epoch = int(raw_epoch)
-            lrs.append((int(row.get("_step", i)), float(row[lr_key]), epoch))
+            if epoch < training_epochs:
+                lrs.append((int(row.get("_step", i)), float(row[lr_key]), epoch))
         if not lrs:
-            return {"milestones": [], "factor": 1.0, "epochs": total_epochs, "lr_key": lr_key, "drops": []}
+            return {
+                "scheduler": "constant",
+                "milestones": [],
+                "factor": 1.0,
+                "epochs": training_epochs,
+                "best_epoch": best_epoch,
+                "best_val_acc": best_val_acc,
+                "lr_key": lr_key,
+                "drops": [],
+            }
         epoch_lrs = {}
         for step, lr, epoch in lrs:
             epoch_lrs.setdefault(max(epoch, 0), lr)
@@ -561,28 +710,38 @@ def replay_lr_schedule(run_path: str, base_url: str):
             previous_epoch, previous_lr = epoch, lr
         factor = float(torch.tensor(factors).median()) if factors else 1.0
         milestones = [drop["epoch"] for drop in drops]
-        if len(drops) > max(3, total_epochs // 3):
+        if not drops:
+            scheduler = "constant"
+        elif len(drops) > max(3, training_epochs // 3):
+            scheduler = "cosine"
+        else:
+            scheduler = "multistep"
+        if scheduler == "cosine":
             return {
                 "scheduler": "cosine",
                 "milestones": [],
                 "factor": factor,
-                "epochs": total_epochs,
+                "epochs": training_epochs,
+                "best_epoch": best_epoch,
+                "best_val_acc": best_val_acc,
                 "lr_key": lr_key,
                 "drops": drops,
             }
-        total_epochs = max(total_epochs, ordered[-1][0] + 1)
         return {
-            "scheduler": "multistep",
-            "milestones": milestones,
+            "scheduler": scheduler,
+            "milestones": milestones if scheduler == "multistep" else [],
             "factor": factor,
-            "epochs": total_epochs,
+            "epochs": training_epochs,
+            "best_epoch": best_epoch,
+            "best_val_acc": best_val_acc,
             "lr_key": lr_key,
             "drops": drops,
         }
     except Exception as exc:
         raise RuntimeError(
-            f"Could not fetch LR history for {run_path} from {base_url}. "
-            "Check WANDB_BASE_URL, WANDB_API_KEY, and host-specific W&B login."
+            f"Could not determine the best validation epoch and LR schedule for "
+            f"{run_path} from {base_url}. Check that the run contains val_acc "
+            "history and verify WANDB_BASE_URL, WANDB_API_KEY, and host-specific W&B login."
         ) from exc
     finally:
         if previous_url is not None:
@@ -634,7 +793,9 @@ def _existing_base_checkpoints(args: argparse.Namespace) -> list[Path]:
     return checkpoints
 
 
-def retrain_bases(experiment: DictConfig, args: argparse.Namespace):
+def retrain_bases(
+    experiment: DictConfig, args: argparse.Namespace, best_trial_number: int
+):
     base_run_paths = _base_run_paths(experiment, args)
     replay = [
         replay_lr_schedule(path, args.source_wandb_base_url)
@@ -656,16 +817,36 @@ def retrain_bases(experiment: DictConfig, args: argparse.Namespace):
             model.global_mean.copy_(merged.g.mean(0))
             model.global_std.copy_(merged.g.std(0).clamp_min(1e-6))
 
-        if schedule["milestones"]:
-            def configure_optimizers_with_replay(model=self):
-                optimizer = torch.optim.AdamW(model.parameters(), lr=model.learning_rate, weight_decay=model.weight_decay)
+        print(
+            f"Base model {i}: training {schedule['epochs']} epochs "
+            f"(best val_acc={schedule['best_val_acc']:.4f} "
+            f"at epoch {schedule['best_epoch'] + 1})"
+        )
+
+        def configure_optimizers_with_replay(model=model, schedule=schedule):
+            optimizer = torch.optim.AdamW(
+                model.parameters(),
+                lr=model.learning_rate,
+                weight_decay=model.weight_decay,
+            )
+            if schedule["scheduler"] == "cosine":
+                scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer, T_max=schedule["epochs"]
+                )
+            elif schedule["scheduler"] == "multistep":
                 scheduler = torch.optim.lr_scheduler.MultiStepLR(
                     optimizer,
                     milestones=schedule["milestones"],
                     gamma=schedule["factor"],
                 )
-                return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}
-            model.configure_optimizers = configure_optimizers_with_replay
+            else:
+                return optimizer
+            return {
+                "optimizer": optimizer,
+                "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"},
+            }
+
+        model.configure_optimizers = configure_optimizers_with_replay
 
         checkpoint_dir = ROOT / "checkpoints" / f"{checkpoint_prefix}-model{i}"
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -680,11 +861,19 @@ def retrain_bases(experiment: DictConfig, args: argparse.Namespace):
             name=f"{args.study_name}-base-model{i}",
             group=args.study_name,
             job_type="base_retrain",
-            tags=["final_retrain", "base_model", f"model{i}", args.experiment_number],
+            tags=_wandb_tags(
+                args,
+                best_trial_number,
+                "final_retrain",
+                "base_model",
+                f"model{i}",
+            ),
             reinit=True,
             config={
                 "study_name": args.study_name,
                 "experiment_number": args.experiment_number,
+                "best_trial_number": best_trial_number,
+                "objective": args.objective,
                 "base_model_index": i,
                 "source_run": base_run_paths[i - 1],
                 "lr_replay": schedule,
@@ -716,7 +905,7 @@ def retrain_bases(experiment: DictConfig, args: argparse.Namespace):
     return retrained_checkpoints, replay
 
 
-def _final_head_params(study: optuna.Study, epochs: int) -> dict:
+def _final_head_params(study: optuna.Study) -> dict:
     best_trial = study.best_trial
     params = dict(best_trial.params)
     required_params = {
@@ -758,7 +947,7 @@ def _final_head_params(study: optuna.Study, epochs: int) -> dict:
         params["hidden_widths"] = tuple(params.pop(key) for key in width_keys)
     else:
         params["hidden_widths"] = ()
-    params["epochs"] = epochs
+    params["epochs"] = _best_head_epochs(best_trial, study.direction.name.lower())
     for key in ("head_dropout", "weight_decay", "learning_rate"):
         params[key] = float(params[key])
     return params
@@ -766,7 +955,7 @@ def _final_head_params(study: optuna.Study, epochs: int) -> dict:
 
 def retrain_head_and_test(experiment: DictConfig, args: argparse.Namespace, study: optuna.Study, retrained_checkpoints, replay):
     best_trial = study.best_trial
-    params = _final_head_params(study, args.epochs)
+    params = _final_head_params(study)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     backbones = []
@@ -795,17 +984,20 @@ def retrain_head_and_test(experiment: DictConfig, args: argparse.Namespace, stud
         project=args.wandb_project,
         name=f"{args.study_name}-final-retrain",
         group=args.study_name,
-        tags=["final_retrain", "test_eval", args.experiment_number],
+        tags=_wandb_tags(
+            args, best_trial.number, "final_retrain", "test_eval"
+        ),
         reinit=True,
         config={
             "study_name": args.study_name,
             "best_trial_number": best_trial.number,
+            "objective": args.objective,
             "best_params": params,
             "base_lr_replay": replay,
         },
     )
     trainer = pl.Trainer(
-        max_epochs=args.epochs,
+        max_epochs=params["epochs"],
         accelerator="auto",
         devices=1,
         callbacks=[
@@ -835,6 +1027,12 @@ def main() -> None:
             study_name=args.study_name,
             storage=f"sqlite:///{args.study_name}.db",
         )
+        expected_direction = "minimize" if args.objective == "loss" else "maximize"
+        if study.direction.name.lower() != expected_direction:
+            raise ValueError(
+                f"Study {args.study_name!r} optimizes {study.direction.name.lower()}, "
+                f"not {args.objective}; pass the matching --objective."
+            )
         if not study.best_trial:
             raise RuntimeError("Existing study has no completed trial.")
     else:
@@ -844,7 +1042,9 @@ def main() -> None:
         retrained_checkpoints = _existing_base_checkpoints(args)
         replay = []
     else:
-        retrained_checkpoints, replay = retrain_bases(experiment, args)
+        retrained_checkpoints, replay = retrain_bases(
+            experiment, args, study.best_trial.number
+        )
     retrain_head_and_test(experiment, args, study, retrained_checkpoints, replay)
 
 

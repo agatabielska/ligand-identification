@@ -48,3 +48,4 @@ results/
 
 src/experiments/ensemble3models/outputs/
 *.db
+*.zip
