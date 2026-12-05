@@ -122,19 +122,27 @@ def _b64(a: np.ndarray) -> str:
 
 
 @st.cache_data(max_entries=64, show_spinner=False)
-def plot_html(data: np.ndarray, title: str, mode: str = "points", filename: str = "plot", weight: str = "values") -> str:
+def plot_html(data: np.ndarray, title: str, mode: str = "points", filename: str = "plot", weight: str = "values",
+              floor: float = 0.0, alpha: float = 1.0, max_points: int = 0) -> str:
+
     """Self-contained three.js page (progressive_plot.html): axes at once, then points stream into GPU buffers.
 
     Only compact typed arrays go to the browser (uint16 coords, float32 values, uint8 volume grid); spheres and
     isosurfaces are built client-side. weight="count" for points drawn ∝ density, so volume mode doesn't count it twice.
     """
-    idx = np.argwhere(data > 0)
+    cut = floor * float(data.max()) if floor > 0 and data.size else 0.0  # display floor, not a resampling threshold
+    idx = np.argwhere(data > cut)
+    if max_points and len(idx) > max_points:  # thin for display only; the blob itself is untouched
+        idx = idx[np.sort(np.random.default_rng(0).choice(len(idx), max_points, replace=False))]
     raw = data[tuple(idx.T)]
+
     norm = (raw - raw.min()) / (np.ptp(raw) + 1e-9) if len(raw) else raw
     order = np.random.default_rng(0).permutation(len(idx))  # random arrival order: whole shape appears, then densifies
     payload: dict[str, Any] = dict(
         mode=mode, title=title, filename=filename, height=PLOT_HEIGHT, colorscale=sequential.Viridis,
+        alpha=alpha,
         shape=list(data.shape), n=len(idx),
+
         coords=_b64(idx[order].astype(np.uint16)), values=_b64(norm[order].astype(np.float32)))
     if mode == "spheres":
         payload.update(radius=0.6)  # voxels, as in render_blob.spheres_trace
@@ -282,6 +290,12 @@ if uploaded_file is not None:
                     st.session_state.setdefault(f"render_mode_{i}", st.session_state.render_mode_all or "points")
                     render_mode = st.radio("3D rendering", RENDER_MODES, key=f"render_mode_{i}", horizontal=True,
                                            on_change=update_global_render_mode, help=RENDER_HELP)
+                    floor, alpha = st.columns(2)
+                    floor = floor.slider("Display floor (% of max)", 0.0, 10.0, 0.0, 0.5, key=f"floor_{i}",
+                                         help="Hides voxels below this share of the blob's max. Display only: the blob "
+                                              "and any transform stack are untouched.") / 100.0
+                    alpha = alpha.slider("Opacity", 0.05, 1.0, 1.0, 0.05, key=f"alpha_{i}")
+
                     # ids stripped so identical stacks share a cache entry (same samples), as before
                     sampled_data, notes, stack_sampled = apply_stack_cached(
                         blob, [{k: v for k, v in it.items() if k != "id"} for it in stack])
@@ -293,7 +307,9 @@ if uploaded_file is not None:
 
                     # One final render per plot; identical HTML on a rerun leaves the iframe alone (no reload).
                     weight = "count" if info["density_sampled"] or stack_sampled else "values"
-                    components.html(plot_html(sampled_data, title, render_mode, f"plot_{i + 1}_{render_mode}", weight),
+                    components.html(plot_html(sampled_data, title, render_mode, f"plot_{i + 1}_{render_mode}", weight,
+                                              floor=floor, alpha=alpha),
+
                                     height=PLOT_HEIGHT + 20)
 
                     # Below each scatter, show a histogram of intensities for displayed points
