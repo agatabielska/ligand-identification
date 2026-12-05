@@ -52,7 +52,7 @@ class ScalarShell(nn.Module):
         # Learnable sampling points on unit sphere (normalized during forward)
         self.sampling_points = nn.Parameter(torch.randn(n_points, self.dim))
 
-    def forward(self, metric: torch.Tensor, r: float) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, metric: torch.Tensor, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
             metric: Diagonal metric G of shape (dim, dim), dim = n_pos + n_neg
@@ -78,43 +78,25 @@ class ScalarShell(nn.Module):
         return s, v
 
 
-class ChannelMixMLP(nn.Module):
-    """
-    Shared MLP followed by a learned gain for every (output, input) channel pair.
-
-    A LayerNorm MLP maps a feature vector to `hidden_dim` units. Each
-    (output channel, input channel) pair then rescales every hidden unit with its
-    own learned gain (`channel_mix`), and a linear layer maps back to `feature_dim`.
-    """
+class AmplitudeMLP(nn.Module):
+    """MLP mapping a feature vector to one amplitude per (output, input) channel pair."""
 
     def __init__(self, feature_dim: int, c_in: int, c_out: int, hidden_dim: int = 64):
         """
         Args:
-            feature_dim: Width of the feature vectors (input and output)
+            feature_dim: Width of the feature vectors (input)
             c_in: Input channels
             c_out: Output channels
             hidden_dim: Hidden layer dimension
         """
         super().__init__()
-        self.feature_dim = feature_dim
         self.c_in = c_in
         self.c_out = c_out
-
-        # MLP applied to the feature vector
-        self.feature_mlp = nn.Sequential(
-            nn.Linear(feature_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
+        self.mlp = nn.Sequential(
+            nn.Linear(feature_dim, hidden_dim), nn.LayerNorm(hidden_dim), nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim), nn.LayerNorm(hidden_dim), nn.GELU(),
+            nn.Linear(hidden_dim, c_out * c_in),
         )
-
-        # One learned gain per (output channel, input channel, hidden unit)
-        self.channel_mix = nn.Parameter(torch.randn(c_out, c_in, hidden_dim))
-        nn.init.xavier_uniform_(self.channel_mix)
-
-        self.output_proj = nn.Linear(hidden_dim, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -123,13 +105,7 @@ class ChannelMixMLP(nn.Module):
         Returns:
             Per-channel-pair features (..., c_out, c_in)
         """
-        h = self.feature_mlp(x)  # (..., hidden_dim)
-
-        # Elementwise gain for each (o, i) pair; no sum over i, so the
-        # input-channel axis is kept
-        h = torch.einsum("...h,oih->...oih", h, self.channel_mix) # (..., c_out, c_in, hidden_dim)
-
-        return self.output_proj(h).squeeze(-1) # (..., c_out, c_in)
+        return self.mlp(x).unflatten(-1, (self.c_out, self.c_in))
 
 
 class RadialShellKernel1d(nn.Module):
@@ -141,13 +117,12 @@ class RadialShellKernel1d(nn.Module):
          embeds each (scalar, vector) pair as a `feature_dim` vector, and the
          embeddings are averaged over the points.
       2. ChannelMixMLP turns that vector into features of shape
-         (c_out, c_in, feature_dim).
+         (c_out, c_in).
       3. These are multiplied by a Gaussian ring over the kernel offsets,
          exp(-(|offset| - r_s)² / (2 w_s²)) with fixed width w_s = 0.5 + 0.2·s,
          and by a learnable per-shell weight.
-    The shell contributions are summed and averaged over feature_dim, and a
-    pointwise head (`kernel_head`) transforms the result. The kernel does not
-    depend on the input.
+    The shell contributions are summed and a pointwise head (`kernel_head`)
+    transforms the result. The kernel does not depend on the input.
     """
 
     def __init__(
@@ -207,8 +182,8 @@ class RadialShellKernel1d(nn.Module):
         )
 
         # One ChannelMixMLP per shell
-        self.channel_mlps = nn.ModuleList(
-            [ChannelMixMLP(self.feature_dim, c_in, c_out, hidden_dim) for _ in range(n_shells)]
+        self.amplitude_mlps = nn.ModuleList(
+            [AmplitudeMLP(self.feature_dim, c_in, c_out, hidden_dim) for _ in range(n_shells)]
         )
 
         # Diagonal metric G = diag(+1 x n_pos, -1 x n_neg)
@@ -264,11 +239,11 @@ class RadialShellKernel1d(nn.Module):
             shell_feat = point_feats.mean(dim=0)  # (feature_dim,)
 
             # Per-(output, input) channel features for this shell
-            shell_k = self.channel_mlps[shell_idx](shell_feat)  # (c_out, c_in, feature_dim)
+            shell_amp = self.amplitude_mlps[shell_idx](shell_feat)  # (c_out, c_in)
 
             # Gaussian ring (only r is learnable)
             ring = self._shell_ring(offsets, r, shell_idx)
-            k_accum += self.shell_weights[shell_idx] * shell_k.unsqueeze(-1) * ring
+            k_accum += self.shell_weights[shell_idx] * shell_amp.unsqueeze(-1) * ring
 
         # Flatten (c_out, c_in) into channels for the head
         k_reshaped = k_accum.reshape(
@@ -398,7 +373,6 @@ class RadialShellCNN1d(pl.LightningModule):
         learning_rate, weight_decay: AdamW settings
         scheduler_factor, scheduler_patience: ReduceLROnPlateau settings
     """
-    
     def __init__(
         self,
         n_pos: int = 3,
