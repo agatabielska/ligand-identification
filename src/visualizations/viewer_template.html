@@ -1,0 +1,921 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+  }
+  #wrap { position: relative; width: 100%; height: 100%; }
+  canvas { position: absolute; left: 0; top: 0; display: block; }
+  #ov { pointer-events: none; }
+  #toolbar {
+    position: absolute; top: 8px; right: 10px; z-index: 10;
+    display: flex; gap: 5px; align-items: center;
+  }
+  #toolbar button {
+    font: 600 11px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    padding: 5px 8px; cursor: pointer; border-radius: 5px;
+    border: 1px solid rgba(128,128,128,0.35);
+    backdrop-filter: blur(6px);
+    transition: background 0.12s, transform 0.08s;
+  }
+  #toolbar button:active { transform: scale(0.96); }
+  body.theme-light #toolbar button {
+    background: rgba(255,255,255,0.88); color: #1e293b;
+  }
+  body.theme-light #toolbar button:hover { background: #ffffff; }
+  body.theme-dark #toolbar button {
+    background: rgba(30,41,59,0.85); color: #e2e8f0; border-color: rgba(148,163,184,0.3);
+  }
+  body.theme-dark #toolbar button:hover { background: rgba(51,65,85,0.95); }
+  #hint {
+    position: absolute; bottom: 8px; left: 10px; z-index: 10;
+    font-size: 11px; opacity: 0.7; pointer-events: none;
+  }
+  body.theme-light #hint { color: #334155; }
+  body.theme-dark #hint { color: #cbd5e1; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "data:text/javascript;base64,__THREE_B64__",
+    "three/addons/controls/OrbitControls.js": "data:text/javascript;base64,__ORBIT_B64__",
+    "three/addons/objects/MarchingCubes.js": "data:text/javascript;base64,__MC_B64__"
+  }
+}
+</script>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="gl"></canvas>
+  <canvas id="ov"></canvas>
+  <div id="toolbar">
+    <button id="btn-iso" title="Isometric view">Iso</button>
+    <button id="btn-x" title="View along +X axis">+X</button>
+    <button id="btn-y" title="View along +Y axis">+Y</button>
+    <button id="btn-z" title="View along +Z axis">+Z</button>
+    <button id="btn-reset" title="Reset camera">Reset</button>
+    <button id="btn-png" title="Download high-resolution PNG">PNG (HD)</button>
+  </div>
+  <div id="hint">Drag to rotate · Scroll to zoom · Right-drag to pan (all views synced)</div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { MarchingCubes } from 'three/addons/objects/MarchingCubes.js';
+
+const PAYLOAD = __PAYLOAD__;
+const opts = PAYLOAD.options;
+const isDark = opts.theme === 'dark';
+document.body.className = isDark ? 'theme-dark' : 'theme-light';
+document.body.style.background = isDark ? '#0f172a' : '#ffffff';
+
+const wrap = document.getElementById('wrap');
+const glCanvas = document.getElementById('gl');
+const ovCanvas = document.getElementById('ov');
+const ovCtx = ovCanvas.getContext('2d');
+const HEIGHT = PAYLOAD.height || 680;
+wrap.style.height = HEIGHT + 'px';
+
+// ---- Color utilities ----
+const COLORMAPS = {
+  ice:      ['#1e1b4b','#1d4ed8','#0284c7','#06b6d4','#67e8f9','#ecfeff'],
+  viridis:  ['#440154','#414487','#2a788e','#22a884','#7ad151','#fde725'],
+  plasma:   ['#0d0887','#6a00a8','#b12a90','#e16462','#fca636','#f0f921'],
+  cividis:  ['#002051','#31446b','#666970','#958f78','#cbba69','#fdea45'],
+  inferno:  ['#000004','#420a68','#932667','#dd513a','#fca50a','#fcffa4'],
+  coolwarm: ['#3b4cc0','#6788ee','#9abbff','#dddcdc','#f7a889','#b40426'],
+  slate:    ['#334155','#475569','#64748b','#94a3b8','#cbd5e1','#f1f5f9'],
+};
+
+function hexToRgb01(hex) {
+  const v = parseInt(hex.slice(1), 16);
+  return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
+}
+
+const activeStops = (COLORMAPS[opts.colormap] || COLORMAPS.ice).map(hexToRgb01);
+function sampleColormap(t, outColor) {
+  const c = Math.max(0, Math.min(1, t)) * (activeStops.length - 1);
+  const i = Math.min(activeStops.length - 2, Math.floor(c));
+  const f = c - i;
+  const a = activeStops[i], b = activeStops[i + 1];
+  outColor.setRGB(
+    a[0] + (b[0] - a[0]) * f,
+    a[1] + (b[1] - a[1]) * f,
+    a[2] + (b[2] - a[2]) * f,
+  );
+  return outColor;
+}
+
+const CARBON_THEMES = {
+  slate: '#374151',
+  green: '#22c55e',
+  silver: '#cbd5e1',
+  cyan: '#06b6d4',
+  dark: '#1f2937',
+};
+
+const CPK_COLORS = {
+  C: CARBON_THEMES[opts.carbon_color] || '#374151',
+  N: '#2563eb',
+  O: '#ef4444',
+  S: '#eab308',
+  P: '#f97316',
+  F: '#84cc16',
+  CL: '#16a34a',
+  BR: '#991b1b',
+  I: '#7e22ce',
+  H: '#f8fafc',
+  B: '#f472b6',
+  SI: '#d97706',
+  SE: '#ea580c',
+  MG: '#10b981',
+  CA: '#22c55e',
+  ZN: '#6366f1',
+  FE: '#c2410c',
+  MN: '#a855f7',
+  CU: '#b45309',
+  NI: '#14b8a6',
+  CO: '#ec4899',
+  NA: '#8b5cf6',
+  K: '#7c3aed',
+};
+
+const VDW_RADII = {
+  H: 1.20, C: 1.70, N: 1.55, O: 1.52, F: 1.47, P: 1.80, S: 1.80,
+  CL: 1.75, BR: 1.85, I: 1.98, B: 1.92, SI: 2.10, SE: 1.90,
+  MG: 1.73, CA: 2.31, ZN: 1.39, FE: 2.00, MN: 2.00, CU: 1.40,
+  NI: 1.63, CO: 2.00, NA: 2.27, K: 2.75,
+};
+
+function decodeBase64(b64, TypedArrayCtor) {
+  if (!b64) return new TypedArrayCtor(0);
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TypedArrayCtor(bytes.buffer);
+}
+
+// ---- Compute shared world center & bounding radius (Ångström) ----
+const gridSpan = PAYLOAD.grid_span_xyz || [15, 15, 15];
+const mol = PAYLOAD.molecule;
+let center = new THREE.Vector3(gridSpan[0] / 2, gridSpan[1] / 2, gridSpan[2] / 2);
+let sceneRadius = Math.max(gridSpan[0], gridSpan[1], gridSpan[2]) * 0.55;
+
+if (mol && mol.atoms && mol.atoms.length > 0) {
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (const a of mol.atoms) {
+    if (a.el === 'H' && !opts.show_hydrogens) continue;
+    if (a.x < minX) minX = a.x; if (a.x > maxX) maxX = a.x;
+    if (a.y < minY) minY = a.y; if (a.y > maxY) maxY = a.y;
+    if (a.z < minZ) minZ = a.z; if (a.z > maxZ) maxZ = a.z;
+  }
+  if (isFinite(minX)) {
+    center.set((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2);
+    const molSpan = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ);
+    sceneRadius = Math.max(molSpan * 0.65, Math.max(...gridSpan) * 0.42, 4.0);
+  }
+}
+
+// ---- Build real chemical structure Group (reusable builder per scene) ----
+const sharedAtomGeo = new THREE.SphereGeometry(1, 24, 18);
+const sharedCylGeo = new THREE.CylinderGeometry(1, 1, 1, 14, 1, false);
+const sharedSphereCloudGeo = new THREE.IcosahedronGeometry(1, 1);
+
+function buildMoleculeGroup() {
+  const group = new THREE.Group();
+  if (!opts.show_molecule || !mol || !mol.atoms || mol.atoms.length === 0) return group;
+
+  const atoms = mol.atoms;
+  const bonds = mol.bonds || [];
+  const rep = opts.chem_rep || 'ball_and_stick';
+  const showH = !!opts.show_hydrogens;
+
+  // Build adjacency for nice double/triple bond plane orientation
+  const adj = atoms.map(() => []);
+  for (const b of bonds) {
+    adj[b.a].push(b.b);
+    adj[b.b].push(b.a);
+  }
+
+  const visibleIdx = [];
+  const isVisible = new Array(atoms.length).fill(false);
+  for (let i = 0; i < atoms.length; i++) {
+    if (atoms[i].el === 'H' && !showH) continue;
+    visibleIdx.push(i);
+    isVisible[i] = true;
+  }
+
+  const mat = new THREE.MeshStandardMaterial({
+    roughness: 0.30,
+    metalness: 0.08,
+  });
+
+  // 1. Atoms (InstancedMesh)
+  if (visibleIdx.length > 0 && rep !== 'wireframe') {
+    const atomMesh = new THREE.InstancedMesh(sharedAtomGeo, mat, visibleIdx.length);
+    const m4 = new THREE.Matrix4();
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const scl = new THREE.Vector3();
+    const col = new THREE.Color();
+
+    for (let k = 0; k < visibleIdx.length; k++) {
+      const i = visibleIdx[k];
+      const a = atoms[i];
+      const vdw = VDW_RADII[a.el] || 1.70;
+      const isIsolated = adj[i].filter(j => isVisible[j]).length === 0;
+      let r;
+      if (rep === 'vdw') {
+        r = vdw * 0.85;
+      } else if (rep === 'sticks') {
+        r = isIsolated ? Math.max(0.45, vdw * 0.35) : 0.165;
+      } else {
+        // ball_and_stick
+        r = isIsolated ? Math.max(0.50, vdw * 0.36) : Math.max(0.24, Math.min(0.55, vdw * 0.25));
+      }
+      pos.set(a.x - center.x, a.y - center.y, a.z - center.z);
+      scl.set(r, r, r);
+      m4.compose(pos, quat, scl);
+      atomMesh.setMatrixAt(k, m4);
+      col.set(CPK_COLORS[a.el] || '#94a3b8');
+      atomMesh.setColorAt(k, col);
+    }
+    atomMesh.instanceMatrix.needsUpdate = true;
+    if (atomMesh.instanceColor) atomMesh.instanceColor.needsUpdate = true;
+    atomMesh.renderOrder = 1;
+    group.add(atomMesh);
+  }
+
+  // 2. Bonds
+  if (rep === 'wireframe') {
+    const linePos = [];
+    const lineCol = [];
+    const ca = new THREE.Color(), cb = new THREE.Color();
+    for (const b of bonds) {
+      if (!isVisible[b.a] || !isVisible[b.b]) continue;
+      const A = atoms[b.a], B = atoms[b.b];
+      const mx = (A.x + B.x) / 2 - center.x;
+      const my = (A.y + B.y) / 2 - center.y;
+      const mz = (A.z + B.z) / 2 - center.z;
+      ca.set(CPK_COLORS[A.el] || '#94a3b8');
+      cb.set(CPK_COLORS[B.el] || '#94a3b8');
+      linePos.push(A.x - center.x, A.y - center.y, A.z - center.z, mx, my, mz);
+      lineCol.push(ca.r, ca.g, ca.b, ca.r, ca.g, ca.b);
+      linePos.push(mx, my, mz, B.x - center.x, B.y - center.y, B.z - center.z);
+      lineCol.push(cb.r, cb.g, cb.b, cb.r, cb.g, cb.b);
+    }
+    if (linePos.length > 0) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(linePos, 3));
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(lineCol, 3));
+      group.add(new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ vertexColors: true })));
+    }
+    // Small spheres for isolated atoms in wireframe
+    const isoList = visibleIdx.filter(i => adj[i].filter(j => isVisible[j]).length === 0);
+    if (isoList.length > 0) {
+      const isoMesh = new THREE.InstancedMesh(sharedAtomGeo, mat, isoList.length);
+      const m4 = new THREE.Matrix4();
+      const col = new THREE.Color();
+      isoList.forEach((i, k) => {
+        const a = atoms[i];
+        m4.makeTranslation(a.x - center.x, a.y - center.y, a.z - center.z).scale(new THREE.Vector3(0.4, 0.4, 0.4));
+        isoMesh.setMatrixAt(k, m4);
+        isoMesh.setColorAt(k, col.set(CPK_COLORS[a.el] || '#94a3b8'));
+      });
+      isoMesh.instanceMatrix.needsUpdate = true;
+      if (isoMesh.instanceColor) isoMesh.instanceColor.needsUpdate = true;
+      group.add(isoMesh);
+    }
+  } else if (rep !== 'vdw' && bonds.length > 0) {
+    // Build split-color cylinders for single, double, triple, and aromatic bonds
+    const segs = []; // {p1, p2, r, colorHex}
+    const pA = new THREE.Vector3(), pB = new THREE.Vector3(), dir = new THREE.Vector3();
+    const perp = new THREE.Vector3(), tmp = new THREE.Vector3();
+
+    for (const b of bonds) {
+      if (!isVisible[b.a] || !isVisible[b.b]) continue;
+      const A = atoms[b.a], B = atoms[b.b];
+      pA.set(A.x - center.x, A.y - center.y, A.z - center.z);
+      pB.set(B.x - center.x, B.y - center.y, B.z - center.z);
+      dir.subVectors(pB, pA);
+      const len = dir.length();
+      if (len < 1e-4) continue;
+      dir.divideScalar(len);
+
+      // Choose in-plane perpendicular direction using a bonded neighbor if available
+      perp.set(0, 0, 0);
+      const nbrs = [...adj[b.a], ...adj[b.b]].filter(n => n !== b.a && n !== b.b && isVisible[n]);
+      for (const n of nbrs) {
+        const N = atoms[n];
+        tmp.set(N.x - center.x, N.y - center.y, N.z - center.z).sub(pA);
+        // Project tmp orthogonal to dir
+        tmp.addScaledVector(dir, -tmp.dot(dir));
+        if (tmp.lengthSq() > 1e-4) {
+          perp.copy(tmp).normalize();
+          break;
+        }
+      }
+      if (perp.lengthSq() < 1e-4) {
+        const ref = Math.abs(dir.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+        perp.crossVectors(dir, ref).normalize();
+      }
+
+      const cA = CPK_COLORS[A.el] || '#94a3b8';
+      const cB = CPK_COLORS[B.el] || '#94a3b8';
+      const pushSplit = (aPt, bPt, r) => {
+        const mid = aPt.clone().add(bPt).multiplyScalar(0.5);
+        segs.push({ p1: aPt, p2: mid, r, col: cA });
+        segs.push({ p1: mid, p2: bPt, r, col: cB });
+      };
+
+      const order = b.o || 1;
+      const isArom = !!b.ar;
+
+      if (rep === 'sticks' && order === 1 && !isArom) {
+        pushSplit(pA.clone(), pB.clone(), 0.16);
+      } else if (isArom) {
+        const off = rep === 'sticks' ? 0.11 : 0.095;
+        const rSolid = rep === 'sticks' ? 0.11 : 0.072;
+        const rDash = rep === 'sticks' ? 0.075 : 0.055;
+        pushSplit(pA.clone().addScaledVector(perp, -off), pB.clone().addScaledVector(perp, -off), rSolid);
+        // Dashed second bond (3 crisp dashes)
+        const nDash = 3;
+        for (let d = 0; d < nDash; d++) {
+          const t0 = 0.12 + (d / nDash) * 0.76;
+          const t1 = t0 + 0.15;
+          const d0 = pA.clone().lerp(pB, t0).addScaledVector(perp, off);
+          const d1 = pA.clone().lerp(pB, t1).addScaledVector(perp, off);
+          segs.push({ p1: d0, p2: d1, r: rDash, col: (t0 + t1) / 2 < 0.5 ? cA : cB });
+        }
+      } else if (order === 2) {
+        const off = rep === 'sticks' ? 0.11 : 0.095;
+        const r = rep === 'sticks' ? 0.095 : 0.068;
+        pushSplit(pA.clone().addScaledVector(perp, -off), pB.clone().addScaledVector(perp, -off), r);
+        pushSplit(pA.clone().addScaledVector(perp, off), pB.clone().addScaledVector(perp, off), r);
+      } else if (order >= 3) {
+        const off = 0.125;
+        const r = 0.056;
+        pushSplit(pA.clone(), pB.clone(), r);
+        pushSplit(pA.clone().addScaledVector(perp, -off), pB.clone().addScaledVector(perp, -off), r);
+        pushSplit(pA.clone().addScaledVector(perp, off), pB.clone().addScaledVector(perp, off), r);
+      } else {
+        pushSplit(pA.clone(), pB.clone(), 0.105);
+      }
+    }
+
+    if (segs.length > 0) {
+      const bondMesh = new THREE.InstancedMesh(sharedCylGeo, mat, segs.length);
+      const up = new THREE.Vector3(0, 1, 0);
+      const m4 = new THREE.Matrix4();
+      const quat = new THREE.Quaternion();
+      const mid = new THREE.Vector3();
+      const dVec = new THREE.Vector3();
+      const scl = new THREE.Vector3();
+      const col = new THREE.Color();
+
+      for (let i = 0; i < segs.length; i++) {
+        const s = segs[i];
+        dVec.subVectors(s.p2, s.p1);
+        const h = dVec.length();
+        mid.addVectors(s.p1, s.p2).multiplyScalar(0.5);
+        quat.setFromUnitVectors(up, dVec.divideScalar(h || 1));
+        scl.set(s.r, h, s.r);
+        m4.compose(mid, quat, scl);
+        bondMesh.setMatrixAt(i, m4);
+        bondMesh.setColorAt(i, col.set(s.col));
+      }
+      bondMesh.instanceMatrix.needsUpdate = true;
+      if (bondMesh.instanceColor) bondMesh.instanceColor.needsUpdate = true;
+      bondMesh.renderOrder = 1;
+      group.add(bondMesh);
+    }
+  }
+
+  return group;
+}
+
+// ---- Build Point Cloud Object (points / spheres / isosurface) ----
+function buildCloudObject(panel) {
+  const mode = opts.cloud_mode || 'points';
+  const n = panel.n || 0;
+  if (n === 0) return null;
+
+  const coords = decodeBase64(panel.coords_b64, Float32Array);
+  const valsU8 = decodeBase64(panel.vals_b64, Uint8Array);
+  const alpha = opts.cloud_opacity ?? 0.55;
+  const col = new THREE.Color();
+
+  if (mode === 'isosurface' && panel.grid_b64) {
+    const group = new THREE.Group();
+    const grid = decodeBase64(panel.grid_b64, Uint8Array);
+    const [gx, gy, gz] = panel.grid_shape;
+    const res = Math.max(gx, gy, gz) + 3;
+    const mc = new MarchingCubes(res, new THREE.MeshBasicMaterial(), false, false, 450000);
+    mc.field.fill(0);
+    for (let x = 0; x < gx; x++) {
+      for (let y = 0; y < gy; y++) {
+        for (let z = 0; z < gz; z++) {
+          mc.field[(x + 1) + (y + 1) * res + (z + 1) * res * res] =
+            grid[(x * gy + y) * gz + z] / 255.0;
+        }
+      }
+    }
+    const levels = [0.22, 0.45, 0.70];
+    const opMult = [0.42, 0.65, 0.90];
+    levels.forEach((lvl, li) => {
+      mc.isolation = lvl;
+      mc.update();
+      if (mc.count <= 0) return;
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(mc.positionArray.slice(0, mc.count * 3), 3));
+      geo.setAttribute('normal', new THREE.BufferAttribute(mc.normalArray.slice(0, mc.count * 3), 3));
+      sampleColormap((li + 0.35) / levels.length, col);
+      const m = new THREE.Mesh(
+        geo,
+        new THREE.MeshStandardMaterial({
+          color: col.clone(),
+          transparent: true,
+          opacity: Math.min(0.85, alpha * opMult[li]),
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          roughness: 0.45,
+          metalness: 0.05,
+        })
+      );
+      const vx = panel.grid_step || 0.2;
+      m.scale.setScalar((res / 2) * vx);
+      m.position.set(
+        (panel.origin[0] + res / 2 - 1) * vx - center.x,
+        (panel.origin[1] + res / 2 - 1) * vx - center.y,
+        (panel.origin[2] + res / 2 - 1) * vx - center.z,
+      );
+      m.renderOrder = 2 + li;
+      group.add(m);
+    });
+    return group;
+  }
+
+  if (mode === 'spheres') {
+    const maxSpheres = Math.min(n, 35000);
+    const step = n > maxSpheres ? n / maxSpheres : 1;
+    const count = Math.floor(n / step);
+    const radius = opts.sphere_radius ?? 0.14;
+    const mat = new THREE.MeshStandardMaterial({
+      roughness: 0.5,
+      metalness: 0.05,
+      transparent: alpha < 0.99,
+      opacity: alpha,
+      depthWrite: alpha >= 0.99,
+    });
+    const inst = new THREE.InstancedMesh(sharedSphereCloudGeo, mat, count);
+    const m4 = new THREE.Matrix4();
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const scl = new THREE.Vector3(radius, radius, radius);
+    for (let k = 0; k < count; k++) {
+      const i = Math.min(n - 1, Math.floor(k * step));
+      pos.set(coords[3 * i] - center.x, coords[3 * i + 1] - center.y, coords[3 * i + 2] - center.z);
+      m4.compose(pos, quat, scl);
+      inst.setMatrixAt(k, m4);
+      sampleColormap(valsU8[i] / 255.0, col);
+      inst.setColorAt(k, col);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    inst.renderOrder = 2;
+    return inst;
+  }
+
+  // Default: high-performance GPU shader Points with circular discs & optional density-weighted alpha
+  const posArr = new Float32Array(n * 3);
+  const colArr = new Float32Array(n * 3);
+  const valArr = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    posArr[3 * i] = coords[3 * i] - center.x;
+    posArr[3 * i + 1] = coords[3 * i + 1] - center.y;
+    posArr[3 * i + 2] = coords[3 * i + 2] - center.z;
+    const v = valsU8[i] / 255.0;
+    valArr[i] = v;
+    sampleColormap(v, col);
+    colArr[3 * i] = col.r;
+    colArr[3 * i + 1] = col.g;
+    colArr[3 * i + 2] = col.b;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
+  geo.setAttribute('aVal', new THREE.BufferAttribute(valArr, 1));
+
+  // Slightly larger default point size for sparse 2000-pt clouds so they read clearly
+  const ptScale = panel.is_sparse ? 1.45 : 1.0;
+  const ptSize = (opts.point_size ?? 4.5) * ptScale;
+  // Density-weighted alpha helps raw dense clouds stay translucent around the molecule
+  const densAlpha = (opts.density_alpha && !panel.is_sparse) ? 1.0 : (opts.density_alpha ? 0.55 : 0.0);
+
+  const shaderMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uSize: { value: ptSize },
+      uOpacity: { value: alpha },
+      uDensAlpha: { value: densAlpha },
+      uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+    },
+    vertexShader: `
+      attribute float aVal;
+      varying vec3 vColor;
+      varying float vVal;
+      uniform float uSize;
+      uniform float uPixelRatio;
+      void main() {
+        vColor = color;
+        vVal = aVal;
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+        float atten = 22.0 / max(4.0, -mvPosition.z);
+        gl_PointSize = clamp(uSize * uPixelRatio * atten, 1.8, 22.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vColor;
+      varying float vVal;
+      uniform float uOpacity;
+      uniform float uDensAlpha;
+      void main() {
+        vec2 uv = gl_PointCoord - vec2(0.5);
+        float r2 = dot(uv, uv);
+        if (r2 > 0.25) discard;
+        float soft = smoothstep(0.25, 0.14, r2);
+        float w = mix(1.0, pow(clamp(vVal, 0.06, 1.0), 1.35), uDensAlpha);
+        float a = uOpacity * w * soft;
+        if (a < 0.01) discard;
+        gl_FragColor = vec4(vColor, a);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    vertexColors: true,
+  });
+
+  const pts = new THREE.Points(geo, shaderMat);
+  pts.renderOrder = 2;
+  return pts;
+}
+
+// ---- Create one scene per panel (sharing lights & aligned molecule) ----
+const panels = PAYLOAD.panels || [];
+const panelScenes = panels.map((p) => {
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(isDark ? '#0f172a' : '#ffffff');
+
+  const amb = new THREE.AmbientLight(0xffffff, isDark ? 0.55 : 0.65);
+  const hemi = new THREE.HemisphereLight(0xffffff, isDark ? 0x1e293b : 0xdbeafe, 0.45);
+  const key = new THREE.DirectionalLight(0xffffff, 0.85);
+  key.position.set(1.2, 1.8, 2.2);
+  const rim = new THREE.DirectionalLight(0xdbeafe, 0.35);
+  rim.position.set(-1.5, -1.0, -1.5);
+  scene.add(amb, hemi, key, rim);
+
+  // Subtle bounding box wireframe if enabled
+  if (opts.show_box) {
+    const boxGeo = new THREE.BoxGeometry(gridSpan[0], gridSpan[1], gridSpan[2]);
+    const edges = new THREE.EdgesGeometry(boxGeo);
+    const boxLine = new THREE.LineSegments(
+      edges,
+      new THREE.LineBasicMaterial({ color: isDark ? 0x334155 : 0xcbd5e1, transparent: true, opacity: 0.45 })
+    );
+    boxLine.position.set(gridSpan[0] / 2 - center.x, gridSpan[1] / 2 - center.y, gridSpan[2] / 2 - center.z);
+    scene.add(boxLine);
+  }
+
+  scene.add(buildMoleculeGroup());
+  const cloudObj = buildCloudObject(p);
+  if (cloudObj) scene.add(cloudObj);
+  return { panel: p, scene, cloudObj };
+});
+
+// ---- Renderer, Shared Camera, and Shared OrbitControls ----
+const renderer = new THREE.WebGLRenderer({
+  canvas: glCanvas,
+  antialias: true,
+  preserveDrawingBuffer: true,
+});
+renderer.setClearColor(isDark ? 0x0f172a : 0xffffff, 1);
+
+const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 1000);
+const controls = new OrbitControls(camera, glCanvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.rotateSpeed = 0.85;
+controls.zoomSpeed = 1.0;
+
+function setCameraView(dirVec) {
+  const dist = sceneRadius * 2.55;
+  controls.target.set(0, 0, 0);
+  camera.position.copy(dirVec).normalize().multiplyScalar(dist);
+  camera.up.set(0, 1, 0);
+  if (Math.abs(dirVec.y) > 0.95) camera.up.set(0, 0, -1);
+  camera.lookAt(0, 0, 0);
+  controls.update();
+}
+setCameraView(new THREE.Vector3(1.1, 0.85, 1.25));
+
+// ---- Tile Layout Geometry ----
+function computeTiles(W, H) {
+  const n = panelScenes.length;
+  if (n <= 1) return [{ x: 0, y: 0, w: W, h: H }];
+  if (opts.layout === 'strip') {
+    const tw = W / n;
+    return panelScenes.map((_, i) => ({ x: i * tw, y: 0, w: tw, h: H }));
+  }
+  // Default 2 + 3 grid (2 raw blobs on top, 3 preprocessed clouds on bottom)
+  if (n === 5) {
+    const topH = Math.floor(H * 0.5);
+    const botH = H - topH;
+    const wTop = W / 2;
+    const wBot = W / 3;
+    return [
+      { x: 0,        y: 0,    w: wTop, h: topH },
+      { x: wTop,     y: 0,    w: W - wTop, h: topH },
+      { x: 0,        y: topH, w: wBot, h: botH },
+      { x: wBot,     y: topH, w: wBot, h: botH },
+      { x: 2 * wBot, y: topH, w: W - 2 * wBot, h: botH },
+    ];
+  }
+  const cols = Math.ceil(Math.sqrt(n));
+  const rows = Math.ceil(n / cols);
+  const tw = W / cols, th = H / rows;
+  return panelScenes.map((_, i) => ({
+    x: (i % cols) * tw,
+    y: Math.floor(i / cols) * th,
+    w: tw,
+    h: th,
+  }));
+}
+
+// ---- Draw 2D Overlay (Titles, Badges, Atom Labels, Colorbar, Scale Bar, Axis Triad) ----
+function drawOverlay(ctx, W, H, scale, tiles) {
+  ctx.save();
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  const borderCol = isDark ? 'rgba(148,163,184,0.22)' : 'rgba(148,163,184,0.40)';
+  const titleCol = isDark ? '#f1f5f9' : '#0f172a';
+  const subCol = isDark ? '#94a3b8' : '#475569';
+  const pillBg = isDark ? 'rgba(15,23,42,0.72)' : 'rgba(255,255,255,0.82)';
+
+  const proj = new THREE.Vector3();
+  const visibleAtoms = (opts.show_labels && opts.show_molecule && mol && mol.atoms)
+    ? mol.atoms.filter(a => a.el !== 'H' || opts.show_hydrogens)
+    : [];
+
+  tiles.forEach((tile, idx) => {
+    const p = panelScenes[idx].panel;
+    // Tile border
+    if (tiles.length > 1) {
+      ctx.strokeStyle = borderCol;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(tile.x + 0.5, tile.y + 0.5, tile.w - 1, tile.h - 1);
+    }
+
+    // Tile header pill
+    const headerX = tile.x + 10;
+    const headerY = tile.y + 10;
+    const countTxt = p.key === 'none'
+      ? 'Chemical structure only'
+      : (p.displayed < p.total
+          ? `${p.displayed.toLocaleString()} / ${p.total.toLocaleString()} pts`
+          : `${p.total.toLocaleString()} pts`);
+    ctx.font = '600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    const wTitle = ctx.measureText(p.label).width;
+    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    const wSub = ctx.measureText(countTxt).width;
+    const boxW = Math.max(wTitle, wSub) + 16;
+
+    ctx.fillStyle = pillBg;
+    ctx.beginPath();
+    ctx.roundRect(headerX - 4, headerY - 4, boxW, 34, 6);
+    ctx.fill();
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = titleCol;
+    ctx.font = '600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.fillText(p.label, headerX + 4, headerY);
+    ctx.fillStyle = subCol;
+    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.fillText(countTxt, headerX + 4, headerY + 15);
+
+    // Optional prediction badge (hidden completely in Presentation Mode!)
+    if (p.badge && !opts.presentation_mode) {
+      const bText = p.badge.text;
+      ctx.font = '700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      const bw = ctx.measureText(bText).width + 14;
+      const bx = headerX + boxW + 4;
+      const by = headerY + 2;
+      const bgMap = {
+        good:  isDark ? 'rgba(22,163,74,0.85)'  : 'rgba(22,163,74,0.16)',
+        mixed: isDark ? 'rgba(217,119,6,0.85)'  : 'rgba(217,119,6,0.18)',
+        bad:   isDark ? 'rgba(220,38,38,0.85)'  : 'rgba(220,38,38,0.16)',
+      };
+      const fgMap = {
+        good:  isDark ? '#ffffff' : '#15803d',
+        mixed: isDark ? '#ffffff' : '#b45309',
+        bad:   isDark ? '#ffffff' : '#b91c1c',
+      };
+      ctx.fillStyle = bgMap[p.badge.status] || bgMap.mixed;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, 20, 10);
+      ctx.fill();
+      ctx.fillStyle = fgMap[p.badge.status] || fgMap.mixed;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(bText, bx + bw / 2, by + 10.5);
+    }
+
+    // Atom labels projected per tile
+    if (visibleAtoms.length > 0) {
+      camera.aspect = tile.w / Math.max(1, tile.h);
+      camera.updateProjectionMatrix();
+      ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (const a of visibleAtoms) {
+        proj.set(a.x - center.x, a.y - center.y, a.z - center.z).project(camera);
+        if (proj.z > 1 || proj.z < -1) continue;
+        const sx = tile.x + (proj.x * 0.5 + 0.5) * tile.w;
+        const sy = tile.y + (-proj.y * 0.5 + 0.5) * tile.h;
+        if (sx < tile.x + 8 || sx > tile.x + tile.w - 8 || sy < tile.y + 38 || sy > tile.y + tile.h - 8) continue;
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = isDark ? 'rgba(15,23,42,0.85)' : 'rgba(255,255,255,0.9)';
+        ctx.strokeText(a.id, sx, sy - 9);
+        ctx.fillStyle = isDark ? '#f8fafc' : '#0f172a';
+        ctx.fillText(a.id, sx, sy - 9);
+      }
+    }
+  });
+
+  // Compact shared density colorbar (bottom-right)
+  if (panelScenes.some(ps => ps.panel.n > 0)) {
+    const barW = 110, barH = 10;
+    const bx = W - barW - 18, by = H - 30;
+    ctx.fillStyle = pillBg;
+    ctx.beginPath();
+    ctx.roundRect(bx - 10, by - 18, barW + 20, 40, 6);
+    ctx.fill();
+
+    const grad = ctx.createLinearGradient(bx, 0, bx + barW, 0);
+    const stopsHex = COLORMAPS[opts.colormap] || COLORMAPS.ice;
+    stopsHex.forEach((h, i) => grad.addColorStop(i / (stopsHex.length - 1), h));
+    ctx.fillStyle = grad;
+    ctx.fillRect(bx, by, barW, barH);
+    ctx.strokeStyle = borderCol;
+    ctx.strokeRect(bx, by, barW, barH);
+
+    ctx.fillStyle = subCol;
+    ctx.font = '10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('Relative density', bx + barW / 2, by - 3);
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    ctx.fillText('Low', bx, by + barH + 2);
+    ctx.textAlign = 'right';
+    ctx.fillText('High', bx + barW, by + barH + 2);
+  }
+
+  // Mini XYZ orientation triad (bottom-left of first tile, above hint)
+  if (tiles.length > 0) {
+    const tx = 32, ty = H - 44;
+    const invQ = camera.quaternion.clone().invert();
+    const axes = [
+      { v: new THREE.Vector3(1, 0, 0), col: '#ef4444', lbl: 'X' },
+      { v: new THREE.Vector3(0, 1, 0), col: '#22c55e', lbl: 'Y' },
+      { v: new THREE.Vector3(0, 0, 1), col: '#3b82f6', lbl: 'Z' },
+    ];
+    axes.forEach(ax => ax.v.applyQuaternion(invQ));
+    axes.sort((a, b) => a.v.z - b.v.z);
+    ctx.lineWidth = 2;
+    ctx.font = '700 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const ax of axes) {
+      const ex = tx + ax.v.x * 18;
+      const ey = ty - ax.v.y * 18;
+      ctx.strokeStyle = ax.col;
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+      ctx.fillStyle = ax.col;
+      ctx.fillText(ax.lbl, tx + ax.v.x * 26, ty - ax.v.y * 26);
+    }
+  }
+
+  ctx.restore();
+}
+
+// ---- Render Loop (Multi-Viewport Scissor Rendering) ----
+let curW = 1, curH = HEIGHT;
+let curTiles = [];
+
+function renderAll(W, H, pixelRatio, ovTargetCtx) {
+  const tiles = computeTiles(W, H);
+  renderer.setPixelRatio(pixelRatio);
+  renderer.setSize(W, H, false);
+  renderer.setScissorTest(true);
+
+  for (let i = 0; i < panelScenes.length; i++) {
+    const t = tiles[i];
+    // WebGL viewport origin is bottom-left!
+    const glY = H - (t.y + t.h);
+    renderer.setViewport(t.x, glY, t.w, t.h);
+    renderer.setScissor(t.x, glY, t.w, t.h);
+    camera.aspect = t.w / Math.max(1, t.h);
+    camera.updateProjectionMatrix();
+
+    // Update shader pixelRatio for crisp HD PNG export
+    const co = panelScenes[i].cloudObj;
+    if (co && co.material && co.material.uniforms && co.material.uniforms.uPixelRatio) {
+      co.material.uniforms.uPixelRatio.value = pixelRatio;
+    }
+    renderer.render(panelScenes[i].scene, camera);
+  }
+  renderer.setScissorTest(false);
+  drawOverlay(ovTargetCtx, W, H, pixelRatio, tiles);
+}
+
+function resize() {
+  curW = Math.max(300, window.innerWidth);
+  curH = HEIGHT;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  glCanvas.style.width = curW + 'px';
+  glCanvas.style.height = curH + 'px';
+  ovCanvas.width = Math.round(curW * dpr);
+  ovCanvas.height = Math.round(curH * dpr);
+  ovCanvas.style.width = curW + 'px';
+  ovCanvas.style.height = curH + 'px';
+  curTiles = computeTiles(curW, curH);
+  renderAll(curW, curH, dpr, ovCtx);
+}
+window.addEventListener('resize', resize);
+
+let animId = null;
+function animate() {
+  animId = requestAnimationFrame(animate);
+  controls.update();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  renderAll(curW, curH, dpr, ovCtx);
+}
+
+// ---- Toolbar Actions ----
+document.getElementById('btn-iso').onclick = () => setCameraView(new THREE.Vector3(1.1, 0.85, 1.25));
+document.getElementById('btn-x').onclick   = () => setCameraView(new THREE.Vector3(1, 0, 0));
+document.getElementById('btn-y').onclick   = () => setCameraView(new THREE.Vector3(0, 1, 0));
+document.getElementById('btn-z').onclick   = () => setCameraView(new THREE.Vector3(0, 0, 1));
+document.getElementById('btn-reset').onclick = () => setCameraView(new THREE.Vector3(1.1, 0.85, 1.25));
+
+document.getElementById('btn-png').onclick = () => {
+  const gl = renderer.getContext();
+  const maxDim = Math.min(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), gl.getParameter(gl.MAX_VIEWPORT_DIMS)[0]);
+  const scale = Math.min(3.0, 3200 / Math.max(curW, curH), maxDim / Math.max(curW, curH));
+
+  const out = document.createElement('canvas');
+  out.width = Math.round(curW * scale);
+  out.height = Math.round(curH * scale);
+  const outCtx = out.getContext('2d');
+
+  const tmpOv = document.createElement('canvas');
+  tmpOv.width = out.width;
+  tmpOv.height = out.height;
+  const tmpOvCtx = tmpOv.getContext('2d');
+
+  renderAll(curW, curH, scale, tmpOvCtx);
+  outCtx.fillStyle = isDark ? '#0f172a' : '#ffffff';
+  outCtx.fillRect(0, 0, out.width, out.height);
+  outCtx.drawImage(glCanvas, 0, 0, out.width, out.height);
+  outCtx.drawImage(tmpOv, 0, 0, out.width, out.height);
+
+  // Restore interactive viewport immediately
+  resize();
+
+  out.toBlob((blob) => {
+    if (!blob) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = (PAYLOAD.export_filename || 'ligand_view') + '.png';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  });
+};
+
+resize();
+animate();
+</script>
+</body>
+</html>
