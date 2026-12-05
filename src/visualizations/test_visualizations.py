@@ -1,0 +1,227 @@
+"""Automated unit and integration tests for src/visualizations/."""
+
+from __future__ import annotations
+
+import io
+import struct
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import numpy as np
+
+from src.visualizations.chemistry import (
+    align_ligand_to_density,
+    fetch_ligand_structure,
+    parse_ligand_from_cif,
+    parse_mmcif_categories,
+)
+from src.visualizations.data_index import (
+    CLOUD_SPECS,
+    VOXEL_SIZE_ANGSTROM,
+    build_or_load_catalog,
+    load_cloud,
+    load_dense_zyx,
+    parse_sample_id,
+)
+from src.visualizations.desktop_export import build_desktop_bundle_zip, encode_mrc2014_bytes
+from src.visualizations.predictions_index import load_predictions_catalog
+from src.visualizations.viewer_builder import build_viewer_html
+
+
+SAMPLE_MULTI_CIF = """data_test
+_chem_comp.id TST
+_chem_comp.name 'TEST LIGAND'
+_chem_comp.formula 'C2 O1'
+_chem_comp.formula_weight 40.02
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+HETATM 1 C "C1'" . TST 10.0 20.0 30.0
+HETATM 2 C C2 . TST 11.4 20.0 30.0
+HETATM 3 O O1 . TST 12.6 20.0 30.0
+loop_
+_chem_comp_bond.comp_id
+_chem_comp_bond.atom_id_1
+_chem_comp_bond.atom_id_2
+_chem_comp_bond.value_order
+_chem_comp_bond.pdbx_aromatic_flag
+TST "C1'" C2 SING N
+TST C2 O1 DOUB N
+"""
+
+SAMPLE_SINGLE_ION_CIF = """data_ion
+_chem_comp.id MG
+_chem_comp.name 'MAGNESIUM ION'
+_chem_comp.formula 'Mg 2'
+_chem_comp.formula_weight 24.305
+_atom_site.group_PDB HETATM
+_atom_site.id 1
+_atom_site.type_symbol MG
+_atom_site.label_atom_id MG
+_atom_site.label_alt_id .
+_atom_site.label_comp_id MG
+_atom_site.Cartn_x 100.0
+_atom_site.Cartn_y 110.0
+_atom_site.Cartn_z 120.0
+"""
+
+
+class TestChemistryParsing(unittest.TestCase):
+    def test_parse_loop_and_quoted_atom_ids(self) -> None:
+        cats = parse_mmcif_categories(SAMPLE_MULTI_CIF)
+        self.assertEqual(len(cats["_atom_site"]), 3)
+        self.assertEqual(cats["_atom_site"][0]["label_atom_id"], "C1'")
+        s = parse_ligand_from_cif(SAMPLE_MULTI_CIF, "1TST_A_1_TST", "1TST", "A", "1", "TST", "unit")
+        self.assertEqual(len(s.atoms), 3)
+        self.assertEqual(len(s.bonds), 2)
+        self.assertEqual(s.bonds_source, "chem_comp_bond")
+        self.assertEqual(s.bonds[0].order, 1)
+        self.assertEqual(s.bonds[1].order, 2)
+        self.assertEqual(s.metadata.name, "TEST LIGAND")
+        self.assertAlmostEqual(s.metadata.formula_weight or 0.0, 40.02, places=2)
+
+    def test_parse_single_atom_key_value_cif(self) -> None:
+        s = parse_ligand_from_cif(SAMPLE_SINGLE_ION_CIF, "3JBT_A_1302_MG", "3JBT", "A", "1302", "MG", "unit")
+        self.assertEqual(len(s.atoms), 1)
+        self.assertEqual(s.atoms[0].element, "MG")
+        self.assertEqual(len(s.bonds), 0)
+        self.assertEqual(s.bonds_source, "none")
+
+    def test_synthetic_alignment_recovers_shift(self) -> None:
+        s = parse_ligand_from_cif(SAMPLE_MULTI_CIF, "SYN_A_1_TST", "SYN", "A", "1", "TST", "unit")
+        # Create synthetic 3D density centered +2 voxels along X, -1 along Y, +1 along Z
+        shape_zyx = (31, 31, 41)
+        dense = np.zeros(shape_zyx, dtype=np.float32)
+        mid_xyz = (np.array([41, 31, 31]) - 1) * 0.5 * VOXEL_SIZE_ANGSTROM
+        atom_xyz = np.array([[a.x, a.y, a.z] for a in s.atoms])
+        atom_mid = 0.5 * (atom_xyz.min(0) + atom_xyz.max(0))
+        shifted_xyz = atom_xyz - atom_mid + mid_xyz + np.array([2, -1, 1]) * VOXEL_SIZE_ANGSTROM
+        for pt in shifted_xyz:
+            ix, iy, iz = np.rint(pt / VOXEL_SIZE_ANGSTROM).astype(int)
+            dense[iz - 1 : iz + 2, iy - 1 : iy + 2, ix - 1 : ix + 2] = 1.0
+        al = align_ligand_to_density(s, dense, use_cache=False)
+        self.assertEqual(al.xcorr_shift_voxels_zyx, (1, -1, 2))
+        self.assertAlmostEqual(al.heavy_in_density_frac, 1.0)
+
+
+class TestDataAndPredictions(unittest.TestCase):
+    def test_parse_sample_id(self) -> None:
+        self.assertEqual(parse_sample_id("7R46_j_101_LMT"), ("7R46", "j", "101", "LMT"))
+
+    def test_load_dense_and_sparse_npz(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p_dense = Path(td) / "dense.npz"
+            arr = np.zeros((10, 12, 14), dtype=np.float32)
+            arr[2, 3, 4] = 0.5
+            arr[5, 6, 7] = 1.0
+            np.savez(p_dense, arr_0=arr)
+            c_dense = load_cloud(p_dense, "no_threshold")
+            self.assertEqual(c_dense.shape_zyx, (10, 12, 14))
+            self.assertEqual(c_dense.shape_xyz, (14, 12, 10))
+            self.assertEqual(c_dense.total_nonzero, 2)
+            # (z=2, y=3, x=4) -> physical (x=0.8, y=0.6, z=0.4)
+            np.testing.assert_allclose(c_dense.coords_xyz[0], [0.8, 0.6, 0.4], atol=1e-5)
+
+            p_sparse = Path(td) / "sparse.npz"
+            np.savez(
+                p_sparse,
+                indices=np.array([[2, 3, 4], [5, 6, 7]], dtype=np.int64),
+                values=np.array([0.5, 1.0], dtype=np.float32),
+                shape=np.array([10, 12, 14], dtype=np.int64),
+            )
+            c_sparse = load_cloud(p_sparse, "thresholded_uniform")
+            np.testing.assert_allclose(c_sparse.coords_xyz, c_dense.coords_xyz, atol=1e-5)
+
+    def test_mrc2014_encoding(self) -> None:
+        arr = np.zeros((6, 8, 10), dtype=np.float32)
+        arr[1, 2, 3] = 2.5
+        raw = encode_mrc2014_bytes(arr, voxel_size=0.2)
+        self.assertEqual(len(raw), 1024 + arr.size * 4)
+        self.assertEqual(raw[208:212], b"MAP ")
+        nx, ny, nz, mode = struct.unpack_from("<4i", raw, 0)
+        self.assertEqual((nx, ny, nz, mode), (10, 8, 6, 2))
+
+    def test_real_catalog_predictions_viewer_and_export(self) -> None:
+        cat = build_or_load_catalog()
+        if len(cat) == 0:
+            self.skipTest("Dataset directories not present in this environment")
+        self.assertGreater(len(cat), 1000)
+
+        preds = load_predictions_catalog()
+        self.assertEqual(len(preds.runs), 24)
+        self.assertEqual(len(preds.sample_ids), 13172)
+
+        dis = preds.filter_samples(objective="val_acc", preset="dataset_disagreement")
+        self.assertGreater(len(dis), 100)
+        custom = preds.filter_samples(
+            objective="val_acc",
+            preset="a_correct_b_wrong",
+            run_a_id="MinkLoc | UP | val_acc",
+            run_b_id="MinkLoc | TU | val_acc",
+        )
+        self.assertGreater(len(custom), 100)
+
+        sid = "7R46_j_101_LMT"
+        entry = cat.get(sid)
+        self.assertIsNotNone(entry)
+        assert entry is not None
+
+        clouds = {}
+        cloud_paths = {}
+        for spec in CLOUD_SPECS:
+            p = cat.resolve_path(sid, spec.key)
+            self.assertIsNotNone(p)
+            assert p is not None
+            cloud_paths[spec.key] = p
+            clouds[spec.key] = load_cloud(p, spec.key, max_points=5000 if spec.is_raw else 0)
+
+        struct_obj = fetch_ligand_structure(sid, entry["pdb_id"], entry["chain"], entry["resseq"], entry["comp_id"])
+        dense = load_dense_zyx(cloud_paths["no_threshold"])
+        aligned = align_ligand_to_density(struct_obj, dense)
+        self.assertGreaterEqual(aligned.heavy_in_density_frac, 0.90)
+
+        html = build_viewer_html(
+            aligned,
+            [clouds[s.key] for s in CLOUD_SPECS],
+            clouds["no_threshold"].shape_xyz,
+            options={"cloud_mode": "points", "chem_rep": "ball_and_stick", "theme": "light", "layout": "grid", "show_molecule": True},
+        )
+        self.assertNotIn("__PAYLOAD__", html)
+        self.assertNotIn("__THREE_B64__", html)
+        self.assertIn(sid, html)
+
+        zip_bytes = build_desktop_bundle_zip(sid, aligned, cloud_paths, clouds)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            names = set(zf.namelist())
+            self.assertIn(f"{sid}_ligand.cif", names)
+            self.assertIn("open_in_pymol.pml", names)
+            self.assertIn("open_in_chimerax.cxc", names)
+            self.assertIn(f"{sid}_no_threshold.mrc", names)
+            self.assertEqual(zf.read(f"{sid}_no_threshold.mrc")[208:212], b"MAP ")
+
+
+class TestStreamlitAppEndToEnd(unittest.TestCase):
+    def test_ligand_cloud_viewer_apptest(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        at = AppTest.from_file("src/visualizations/ligand_cloud_viewer.py", default_timeout=30)
+        at.run()
+        self.assertEqual(len(at.exception), 0, f"Exceptions: {at.exception}")
+        # Presentation mode hides prediction dataframes (3 -> 1)
+        n_df_normal = len(at.dataframe)
+        at.toggle[0].set_value(True).run()
+        self.assertEqual(len(at.exception), 0)
+        self.assertLess(len(at.dataframe), n_df_normal)
+
+
+if __name__ == "__main__":
+    unittest.main()
