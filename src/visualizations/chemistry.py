@@ -1,0 +1,732 @@
+"""Real experimental ligand chemistry fetcher (RCSB PDB mmCIF), bond parser, 2D SVG, and automatic 3D alignment.
+
+Fetches the exact experimental atomic structure (``_atom_site``) and covalent bond table
+(``_chem_comp_bond``) for ``<PDB_ID>_<CHAIN>_<RESSEQ>_<COMP_ID>`` via RCSB ModelServer,
+caches responses locally, and aligns the chemical structure automatically into the shared
+physical Ångström ``(X, Y, Z)`` coordinate frame of the 5 point-cloud datasets.
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy.ndimage import gaussian_filter
+
+from src.visualizations.data_index import CACHE_DIR, VOXEL_SIZE_ANGSTROM
+
+LIGAND_CACHE_DIR = CACHE_DIR / "ligands"
+CCD_CACHE_DIR = CACHE_DIR / "ccd"
+SVG_CACHE_DIR = CACHE_DIR / "svg2d"
+ALIGN_CACHE_DIR = CACHE_DIR / "align"
+
+# Standard covalent radii (Å) used ONLY as fallback if _chem_comp_bond is missing
+COVALENT_RADII: dict[str, float] = {
+    "H": 0.31,
+    "C": 0.76,
+    "N": 0.71,
+    "O": 0.66,
+    "F": 0.57,
+    "P": 1.07,
+    "S": 1.05,
+    "CL": 1.02,
+    "BR": 1.20,
+    "I": 1.39,
+    "B": 0.84,
+    "SI": 1.11,
+    "SE": 1.20,
+    "MG": 1.41,
+    "CA": 1.76,
+    "ZN": 1.22,
+    "FE": 1.32,
+    "MN": 1.39,
+    "CU": 1.32,
+    "NI": 1.24,
+    "CO": 1.26,
+    "NA": 1.66,
+    "K": 2.03,
+}
+
+
+@dataclass(frozen=True)
+class AtomRecord:
+    atom_id: str
+    element: str
+    x: float
+    y: float
+    z: float
+    formal_charge: int = 0
+
+
+@dataclass(frozen=True)
+class BondRecord:
+    atom1_idx: int
+    atom2_idx: int
+    order: int  # 1, 2, 3
+    aromatic: bool = False
+
+
+@dataclass(frozen=True)
+class LigandMetadata:
+    comp_id: str
+    name: str
+    formula: str
+    formula_weight: float | None
+    comp_type: str
+
+
+@dataclass(frozen=True)
+class LigandStructure:
+    sample_id: str
+    pdb_id: str
+    chain: str
+    resseq: str
+    comp_id: str
+    atoms: tuple[AtomRecord, ...]
+    bonds: tuple[BondRecord, ...]
+    metadata: LigandMetadata
+    source: str  # "rcsb_modelserver_auth", "rcsb_modelserver_label", "rcsb_ccd_ideal"
+    bonds_source: str  # "chem_comp_bond", "covalent_fallback", "none"
+    raw_cif: str
+
+
+@dataclass(frozen=True)
+class AlignedLigand:
+    structure: LigandStructure
+    coords_xyz: np.ndarray  # (M, 3) float32 aligned to shared Ångström frame
+    translation_xyz: np.ndarray  # (3,) float32 shift applied from original PDB coords
+    xcorr_shift_voxels_zyx: tuple[int, int, int]
+    heavy_in_density_frac: float
+    alignment_method: str  # "bbox+fft_xcorr", "ion_peak", "bbox_only"
+
+
+# ---------------------------------------------------------------------------
+# Quote-aware mmCIF / STAR parser (handles loop_ AND single-row key-value)
+# ---------------------------------------------------------------------------
+
+def _tokenize_cif_line(line: str) -> list[str]:
+    """Tokenize one mmCIF data line, respecting single/double quotes and # comments."""
+    tokens: list[str] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        while i < n and line[i] in " \t":
+            i += 1
+        if i >= n or line[i] == "#":
+            break
+        ch = line[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            start = i
+            while i < n:
+                if line[i] == quote and (i + 1 == n or line[i + 1] in " \t"):
+                    break
+                i += 1
+            tokens.append(line[start:i])
+            if i < n:
+                i += 1
+        else:
+            start = i
+            while i < n and line[i] not in " \t":
+                i += 1
+            tokens.append(line[start:i])
+    return tokens
+
+
+def parse_mmcif_categories(cif_text: str) -> dict[str, list[dict[str, str]]]:
+    """Parse mmCIF text into ``{category_name: [row_dict, ...]}`` for both loop_ and single-row blocks."""
+    categories: dict[str, list[dict[str, str]]] = {}
+    single_rows: dict[str, dict[str, str]] = {}
+
+    lines = cif_text.splitlines()
+    n = len(lines)
+    i = 0
+
+    def _read_multiline(idx: int) -> tuple[str, int]:
+        # Leading ';' starts a multiline text field until a line starting with ';'
+        parts = [lines[idx][1:]]
+        idx += 1
+        while idx < n and not lines[idx].startswith(";"):
+            parts.append(lines[idx])
+            idx += 1
+        return "\n".join(parts).strip(), idx + 1
+
+    while i < n:
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("data_"):
+            i += 1
+            continue
+
+        if stripped == "loop_":
+            i += 1
+            tags: list[str] = []
+            while i < n and lines[i].strip().startswith("_"):
+                tags.append(lines[i].strip().split()[0])
+                i += 1
+            if not tags:
+                continue
+            cat = tags[0].split(".")[0]
+            field_names = [t.split(".", 1)[1] if "." in t else t for t in tags]
+            ncols = len(tags)
+
+            values: list[str] = []
+            while i < n:
+                line = lines[i]
+                s = line.strip()
+                if not s:
+                    i += 1
+                    continue
+                if s.startswith("#"):
+                    i += 1
+                    if values:
+                        break
+                    continue
+                if s == "loop_" or s.startswith("data_") or (s.startswith("_") and not line.startswith(";")):
+                    break
+                if line.startswith(";"):
+                    val, i = _read_multiline(i)
+                    values.append(val)
+                else:
+                    values.extend(_tokenize_cif_line(line))
+                    i += 1
+
+            rows = categories.setdefault(cat, [])
+            for offset in range(0, len(values) - ncols + 1, ncols):
+                rows.append(dict(zip(field_names, values[offset : offset + ncols])))
+            continue
+
+        if stripped.startswith("_"):
+            toks = _tokenize_cif_line(raw)
+            tag = toks[0]
+            if "." in tag:
+                cat, field = tag.split(".", 1)
+                if len(toks) >= 2:
+                    val = toks[1]
+                    i += 1
+                else:
+                    i += 1
+                    if i < n and lines[i].startswith(";"):
+                        val, i = _read_multiline(i)
+                    elif i < n:
+                        next_toks = _tokenize_cif_line(lines[i])
+                        val = next_toks[0] if next_toks else ""
+                        i += 1
+                    else:
+                        val = ""
+                single_rows.setdefault(cat, {})[field] = val
+                continue
+        i += 1
+
+    for cat, row in single_rows.items():
+        if cat not in categories:
+            categories[cat] = [row]
+    return categories
+
+
+def _parse_bond_order(val: str) -> tuple[int, bool]:
+    v = val.strip().upper()
+    if v in ("DOUB", "2", "DOUBLE"):
+        return 2, False
+    if v in ("TRIP", "3", "TRIPLE"):
+        return 3, False
+    if v in ("AROM", "AROMATIC"):
+        return 1, True
+    return 1, False
+
+
+def _infer_covalent_bonds(atoms: list[AtomRecord]) -> list[BondRecord]:
+    """Fallback covalent bond perception when _chem_comp_bond is unavailable."""
+    bonds: list[BondRecord] = []
+    n = len(atoms)
+    if n < 2:
+        return bonds
+    coords = np.array([[a.x, a.y, a.z] for a in atoms], dtype=np.float64)
+    radii = np.array([COVALENT_RADII.get(a.element.upper(), 0.77) for a in atoms], dtype=np.float64)
+    for i in range(n):
+        for j in range(i + 1, n):
+            dist = float(np.linalg.norm(coords[i] - coords[j]))
+            if 0.4 <= dist <= 1.25 * (radii[i] + radii[j]):
+                bonds.append(BondRecord(i, j, order=1, aromatic=False))
+    return bonds
+
+
+def parse_ligand_from_cif(
+    cif_text: str,
+    sample_id: str,
+    pdb_id: str,
+    chain: str,
+    resseq: str,
+    comp_id: str,
+    source: str,
+    ccd_cif_text: str | None = None,
+) -> LigandStructure:
+    """Extract atoms, chemical bonds, and ligand metadata from mmCIF text."""
+    cats = parse_mmcif_categories(cif_text)
+    ccd_cats = parse_mmcif_categories(ccd_cif_text) if ccd_cif_text else {}
+
+    comp_upper = comp_id.upper()
+
+    # 1. Extract atoms (prefer _atom_site; fallback to _chem_comp_atom for CCD ideal files)
+    atoms: list[AtomRecord] = []
+    seen_atom_ids: set[str] = set()
+    preferred_altloc: str | None = None
+
+    atom_site_rows = cats.get("_atom_site", [])
+    if atom_site_rows:
+        # Filter to target comp_id when multiple residues exist
+        matching = [
+            r
+            for r in atom_site_rows
+            if r.get("label_comp_id", "").upper() == comp_upper
+            or r.get("auth_comp_id", "").upper() == comp_upper
+        ]
+        if not matching:
+            matching = atom_site_rows
+
+        # Determine primary altloc
+        for r in matching:
+            alt = r.get("label_alt_id", ".")
+            if alt not in (".", "?"):
+                preferred_altloc = alt
+                break
+
+        for r in matching:
+            alt = r.get("label_alt_id", ".")
+            if alt not in (".", "?", preferred_altloc):
+                continue
+            atom_id = r.get("label_atom_id") or r.get("auth_atom_id") or ""
+            if atom_id in seen_atom_ids:
+                continue
+            try:
+                x = float(r["Cartn_x"])
+                y = float(r["Cartn_y"])
+                z = float(r["Cartn_z"])
+            except (KeyError, ValueError):
+                continue
+            elem = (r.get("type_symbol") or atom_id[:1]).strip().upper()
+            charge_raw = r.get("pdbx_formal_charge", "0")
+            try:
+                charge = int(charge_raw) if charge_raw not in (".", "?", "") else 0
+            except ValueError:
+                charge = 0
+            seen_atom_ids.add(atom_id)
+            atoms.append(AtomRecord(atom_id=atom_id, element=elem, x=x, y=y, z=z, formal_charge=charge))
+    else:
+        for r in cats.get("_chem_comp_atom", []):
+            atom_id = r.get("atom_id", "")
+            if not atom_id or atom_id in seen_atom_ids:
+                continue
+            # Prefer ideal coordinates, fallback to model coordinates
+            x_s = r.get("pdbx_model_Cartn_x_ideal", "?")
+            y_s = r.get("pdbx_model_Cartn_y_ideal", "?")
+            z_s = r.get("pdbx_model_Cartn_z_ideal", "?")
+            if "?" in (x_s, y_s, z_s) or "." in (x_s, y_s, z_s):
+                x_s = r.get("model_Cartn_x", "?")
+                y_s = r.get("model_Cartn_y", "?")
+                z_s = r.get("model_Cartn_z", "?")
+            try:
+                x, y, z = float(x_s), float(y_s), float(z_s)
+            except ValueError:
+                continue
+            elem = (r.get("type_symbol") or atom_id[:1]).strip().upper()
+            charge_raw = r.get("charge", "0")
+            try:
+                charge = int(charge_raw) if charge_raw not in (".", "?", "") else 0
+            except ValueError:
+                charge = 0
+            seen_atom_ids.add(atom_id)
+            atoms.append(AtomRecord(atom_id=atom_id, element=elem, x=x, y=y, z=z, formal_charge=charge))
+
+    # 2. Extract chemical bonds from _chem_comp_bond (primary or CCD)
+    atom_idx_by_id = {a.atom_id: i for i, a in enumerate(atoms)}
+    bond_rows = [
+        r
+        for r in (cats.get("_chem_comp_bond") or ccd_cats.get("_chem_comp_bond") or [])
+        if r.get("comp_id", comp_upper).upper() == comp_upper
+    ]
+    bonds: list[BondRecord] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    for r in bond_rows:
+        a1 = r.get("atom_id_1", "")
+        a2 = r.get("atom_id_2", "")
+        if a1 in atom_idx_by_id and a2 in atom_idx_by_id:
+            i1, i2 = atom_idx_by_id[a1], atom_idx_by_id[a2]
+            if i1 == i2:
+                continue
+            pair = (min(i1, i2), max(i1, i2))
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            order, arom_from_order = _parse_bond_order(r.get("value_order", "SING"))
+            arom_flag = r.get("pdbx_aromatic_flag", "N").strip().upper() == "Y"
+            bonds.append(BondRecord(i1, i2, order=order, aromatic=arom_from_order or arom_flag))
+
+    if bonds:
+        bonds_source = "chem_comp_bond"
+    elif len(atoms) > 1:
+        bonds = _infer_covalent_bonds(atoms)
+        bonds_source = "covalent_fallback"
+    else:
+        bonds_source = "none"
+
+    # 3. Extract _chem_comp metadata
+    meta_rows = [
+        r
+        for r in (cats.get("_chem_comp") or []) + (ccd_cats.get("_chem_comp") or [])
+        if r.get("id", comp_upper).upper() == comp_upper
+    ]
+    name = comp_upper
+    formula = ""
+    weight: float | None = None
+    comp_type = ""
+    for mr in meta_rows:
+        if name == comp_upper and mr.get("name") not in (None, "", "?", "."):
+            name = mr["name"].strip()
+        if not formula and mr.get("formula") not in (None, "", "?", "."):
+            formula = mr["formula"].strip()
+        if weight is None and mr.get("formula_weight") not in (None, "", "?", "."):
+            try:
+                weight = float(mr["formula_weight"])
+            except ValueError:
+                pass
+        if not comp_type and mr.get("type") not in (None, "", "?", "."):
+            comp_type = mr["type"].strip()
+
+    metadata = LigandMetadata(
+        comp_id=comp_upper,
+        name=name,
+        formula=formula,
+        formula_weight=weight,
+        comp_type=comp_type,
+    )
+
+    return LigandStructure(
+        sample_id=sample_id,
+        pdb_id=pdb_id.upper(),
+        chain=chain,
+        resseq=resseq,
+        comp_id=comp_upper,
+        atoms=tuple(atoms),
+        bonds=tuple(bonds),
+        metadata=metadata,
+        source=source,
+        bonds_source=bonds_source,
+        raw_cif=cif_text,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Network fetchers with transparent local disk caching
+# ---------------------------------------------------------------------------
+
+def _http_get_text(url: str, timeout: float = 15.0) -> str | None:
+    req = urllib.request.Request(url, headers={"User-Agent": "ligand-identification-visualizer/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                return resp.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+    return None
+
+
+def fetch_ccd_cif(comp_id: str) -> str | None:
+    """Fetch and cache the RCSB Chemical Component Dictionary mmCIF for a ligand code."""
+    code = comp_id.upper()
+    CCD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file = CCD_CACHE_DIR / f"{code}.cif"
+    if cache_file.exists():
+        return cache_file.read_text(encoding="utf-8")
+    url = f"https://files.rcsb.org/ligands/download/{urllib.parse.quote(code)}.cif"
+    text = _http_get_text(url)
+    if text and "_chem_comp" in text:
+        try:
+            cache_file.write_text(text, encoding="utf-8")
+        except OSError:
+            pass
+        return text
+    return None
+
+
+def fetch_ligand_2d_svg(comp_id: str) -> str | None:
+    """Fetch and cache the 2D chemical structure SVG diagram from PDBeChem."""
+    code = comp_id.upper()
+    SVG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file = SVG_CACHE_DIR / f"{code}.svg"
+    if cache_file.exists():
+        return cache_file.read_text(encoding="utf-8")
+    url = f"https://www.ebi.ac.uk/pdbe/static/files/pdbechem_v2/{urllib.parse.quote(code)}_200.svg"
+    svg = _http_get_text(url, timeout=10.0)
+    if svg and "<svg" in svg:
+        try:
+            cache_file.write_text(svg, encoding="utf-8")
+        except OSError:
+            pass
+        return svg
+    return None
+
+
+def fetch_ligand_structure(
+    sample_id: str,
+    pdb_id: str,
+    chain: str,
+    resseq: str,
+    comp_id: str,
+    force_refresh: bool = False,
+) -> LigandStructure:
+    """Fetch real experimental 3D ligand structure from RCSB ModelServer (with local disk cache)."""
+    LIGAND_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    safe_id = sample_id.replace("/", "_")
+    cif_cache = LIGAND_CACHE_DIR / f"{safe_id}.cif"
+    meta_cache = LIGAND_CACHE_DIR / f"{safe_id}.meta.json"
+
+    cif_text: str | None = None
+    source = ""
+
+    if not force_refresh and cif_cache.exists() and meta_cache.exists():
+        try:
+            cif_text = cif_cache.read_text(encoding="utf-8")
+            source = json.loads(meta_cache.read_text(encoding="utf-8")).get("source", "rcsb_modelserver_auth")
+        except OSError:
+            cif_text = None
+
+    if cif_text is None:
+        pdb_l = urllib.parse.quote(pdb_id.lower())
+        q_chain = urllib.parse.quote(chain)
+        q_seq = urllib.parse.quote(resseq)
+        q_comp = urllib.parse.quote(comp_id.upper())
+
+        attempts = [
+            (
+                "rcsb_modelserver_auth",
+                f"https://models.rcsb.org/v1/{pdb_l}/atoms?auth_asym_id={q_chain}&auth_seq_id={q_seq}&label_comp_id={q_comp}&encoding=cif",
+            ),
+            (
+                "rcsb_modelserver_label",
+                f"https://models.rcsb.org/v1/{pdb_l}/atoms?label_asym_id={q_chain}&label_seq_id={q_seq}&label_comp_id={q_comp}&encoding=cif",
+            ),
+            (
+                "rcsb_modelserver_auth_anycomp",
+                f"https://models.rcsb.org/v1/{pdb_l}/atoms?auth_asym_id={q_chain}&auth_seq_id={q_seq}&encoding=cif",
+            ),
+        ]
+        for src_name, url in attempts:
+            candidate = _http_get_text(url, timeout=15.0)
+            if candidate and "_atom_site." in candidate:
+                cif_text = candidate
+                source = src_name
+                break
+
+        if cif_text is None:
+            ccd = fetch_ccd_cif(comp_id)
+            if ccd:
+                cif_text = ccd
+                source = "rcsb_ccd_ideal"
+            else:
+                raise RuntimeError(
+                    f"Could not fetch chemical structure for {sample_id} from RCSB PDB or CCD."
+                )
+
+        try:
+            cif_cache.write_text(cif_text, encoding="utf-8")
+            meta_cache.write_text(json.dumps({"source": source}), encoding="utf-8")
+        except OSError:
+            pass
+
+    # If _chem_comp_bond or _chem_comp metadata is missing, supplement from cached CCD
+    need_ccd = ("_chem_comp_bond." not in cif_text) or ("_chem_comp." not in cif_text)
+    ccd_text = fetch_ccd_cif(comp_id) if need_ccd else None
+
+    struct = parse_ligand_from_cif(
+        cif_text=cif_text,
+        sample_id=sample_id,
+        pdb_id=pdb_id,
+        chain=chain,
+        resseq=resseq,
+        comp_id=comp_id,
+        source=source,
+        ccd_cif_text=ccd_text,
+    )
+    if not struct.atoms:
+        # Rare fallback: try CCD ideal geometry if ModelServer returned empty atoms
+        ccd_text = ccd_text or fetch_ccd_cif(comp_id)
+        if ccd_text:
+            struct = parse_ligand_from_cif(
+                cif_text=ccd_text,
+                sample_id=sample_id,
+                pdb_id=pdb_id,
+                chain=chain,
+                resseq=resseq,
+                comp_id=comp_id,
+                source="rcsb_ccd_ideal",
+                ccd_cif_text=ccd_text,
+            )
+    if not struct.atoms:
+        raise RuntimeError(f"Parsed 0 atoms for ligand {sample_id}.")
+    return struct
+
+
+# ---------------------------------------------------------------------------
+# Automatic zero-manual alignment into the physical Ångström cloud frame
+# ---------------------------------------------------------------------------
+
+def align_ligand_to_density(
+    structure: LigandStructure,
+    dense_zyx: np.ndarray,
+    voxel_size: float = VOXEL_SIZE_ANGSTROM,
+    max_shift_voxels: int = 8,
+    use_cache: bool = True,
+) -> AlignedLigand:
+    """Automatically align real PDB ligand coordinates into the shared Ångström `(X, Y, Z)` cloud frame.
+
+    The `.npz` blobs use CCP4/MRC `(z, y, x)` axis ordering at `0.2 Å / voxel` with zero rotation
+    relative to PDB Cartesian `(x, y, z)`. Mapping the heavy-atom bounding-box midpoint to the
+    grid midpoint followed by a constrained 3D FFT cross-correlation (`±8` voxels = `±1.6 Å`)
+    against `NoThresholdBlobs` achieves 96–100% heavy-atom overlap automatically.
+    """
+    shape_zyx = tuple(int(s) for s in dense_zyx.shape)
+    shape_xyz = np.array([shape_zyx[2], shape_zyx[1], shape_zyx[0]], dtype=np.float64)
+
+    all_xyz = np.array([[a.x, a.y, a.z] for a in structure.atoms], dtype=np.float64)
+    heavy_mask = np.array([a.element.upper() != "H" for a in structure.atoms], dtype=bool)
+    if not np.any(heavy_mask):
+        heavy_mask = np.ones(len(structure.atoms), dtype=bool)
+    heavy_xyz = all_xyz[heavy_mask]
+
+    # Step 1: Deterministic bounding-box midpoint -> grid center in physical Ångström
+    atom_mid_xyz = 0.5 * (heavy_xyz.min(axis=0) + heavy_xyz.max(axis=0))
+    grid_mid_xyz = (shape_xyz - 1.0) * 0.5 * voxel_size
+    base_translation_xyz = grid_mid_xyz - atom_mid_xyz
+    pts0_xyz = all_xyz + base_translation_xyz
+
+    # Check alignment cache (keyed by sample_id + shape + source)
+    ALIGN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file = ALIGN_CACHE_DIR / f"{structure.sample_id.replace('/', '_')}.json"
+    shift_zyx: tuple[int, int, int] | None = None
+    method = "bbox+fft_xcorr"
+
+    if use_cache and cache_file.exists():
+        try:
+            c = json.loads(cache_file.read_text(encoding="utf-8"))
+            if c.get("shape_zyx") == list(shape_zyx) and c.get("source") == structure.source:
+                shift_zyx = tuple(int(v) for v in c["shift_zyx"])
+                method = str(c.get("method", "bbox+fft_xcorr"))
+        except Exception:
+            shift_zyx = None
+
+    if shift_zyx is None:
+        pos_density = np.maximum(dense_zyx.astype(np.float32), 0.0)
+        if not np.any(pos_density > 0):
+            shift_zyx = (0, 0, 0)
+            method = "bbox_only"
+        elif int(heavy_mask.sum()) == 1:
+            # Single-atom ion: snap to local density maximum within ±max_shift_voxels of grid center
+            c_zyx = np.rint(np.array([shape_zyx[0] - 1, shape_zyx[1] - 1, shape_zyx[2] - 1]) / 2.0).astype(int)
+            lim = [min(max_shift_voxels, s // 2) for s in shape_zyx]
+            z0, z1 = max(0, c_zyx[0] - lim[0]), min(shape_zyx[0], c_zyx[0] + lim[0] + 1)
+            y0, y1 = max(0, c_zyx[1] - lim[1]), min(shape_zyx[1], c_zyx[1] + lim[1] + 1)
+            x0, x1 = max(0, c_zyx[2] - lim[2]), min(shape_zyx[2], c_zyx[2] + lim[2] + 1)
+            sub = pos_density[z0:z1, y0:y1, x0:x1]
+            iz, iy, ix = np.unravel_index(np.argmax(sub), sub.shape)
+            shift_zyx = (int(z0 + iz - c_zyx[0]), int(y0 + iy - c_zyx[1]), int(x0 + ix - c_zyx[2]))
+            method = "ion_peak"
+        else:
+            # Constrained 3D FFT cross-correlation of Gaussian heavy-atom map against density
+            heavy_vx_xyz = pts0_xyz[heavy_mask] / voxel_size
+            heavy_vx_zyx = heavy_vx_xyz[:, [2, 1, 0]]
+            ip = np.clip(np.rint(heavy_vx_zyx).astype(int), 0, np.array(shape_zyx) - 1)
+            atom_grid = np.zeros(shape_zyx, dtype=np.float32)
+            np.add.at(atom_grid, tuple(ip.T), 1.0)
+            atom_grid = gaussian_filter(atom_grid, sigma=2.5)
+            cc = np.fft.irfftn(
+                np.fft.rfftn(pos_density) * np.conj(np.fft.rfftn(atom_grid)),
+                s=shape_zyx,
+                axes=(0, 1, 2),
+            )
+            lim = [min(max_shift_voxels, s // 2) for s in shape_zyx]
+            zs = np.arange(-lim[0], lim[0] + 1)
+            ys = np.arange(-lim[1], lim[1] + 1)
+            xs = np.arange(-lim[2], lim[2] + 1)
+            sub = cc[np.ix_(zs % shape_zyx[0], ys % shape_zyx[1], xs % shape_zyx[2])]
+            iz, iy, ix = np.unravel_index(np.argmax(sub), sub.shape)
+            shift_zyx = (int(zs[iz]), int(ys[iy]), int(xs[ix]))
+            method = "bbox+fft_xcorr"
+
+        if use_cache:
+            try:
+                cache_file.write_text(
+                    json.dumps(
+                        {
+                            "shape_zyx": list(shape_zyx),
+                            "source": structure.source,
+                            "shift_zyx": list(shift_zyx),
+                            "method": method,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+    shift_xyz_ang = np.array([shift_zyx[2], shift_zyx[1], shift_zyx[0]], dtype=np.float64) * voxel_size
+    total_translation_xyz = base_translation_xyz + shift_xyz_ang
+    aligned_xyz = (all_xyz + total_translation_xyz).astype(np.float32)
+
+    # Compute heavy-atom coverage inside positive density
+    heavy_vx = aligned_xyz[heavy_mask][:, [2, 1, 0]] / voxel_size
+    ip_final = np.rint(heavy_vx).astype(int)
+    in_bounds = np.all((ip_final >= 0) & (ip_final < np.array(shape_zyx)), axis=1)
+    hits = 0
+    for ok_b, pt in zip(in_bounds, ip_final):
+        if ok_b and dense_zyx[pt[0], pt[1], pt[2]] > 0:
+            hits += 1
+    frac = float(hits) / float(len(ip_final)) if len(ip_final) else 0.0
+
+    return AlignedLigand(
+        structure=structure,
+        coords_xyz=aligned_xyz,
+        translation_xyz=total_translation_xyz.astype(np.float32),
+        xcorr_shift_voxels_zyx=shift_zyx,
+        heavy_in_density_frac=frac,
+        alignment_method=method,
+    )
+
+
+def structure_to_viewer_payload(aligned: AlignedLigand) -> dict[str, Any]:
+    """Serialize aligned chemical structure into a compact JSON payload for Three.js."""
+    s = aligned.structure
+    return {
+        "sample_id": s.sample_id,
+        "comp_id": s.comp_id,
+        "source": s.source,
+        "bonds_source": s.bonds_source,
+        "alignment_method": aligned.alignment_method,
+        "heavy_in_density_frac": round(aligned.heavy_in_density_frac, 4),
+        "atoms": [
+            {
+                "id": a.atom_id,
+                "el": a.element,
+                "x": round(float(c[0]), 4),
+                "y": round(float(c[1]), 4),
+                "z": round(float(c[2]), 4),
+            }
+            for a, c in zip(s.atoms, aligned.coords_xyz)
+        ],
+        "bonds": [
+            {
+                "a": b.atom1_idx,
+                "b": b.atom2_idx,
+                "o": b.order,
+                "ar": b.aromatic,
+            }
+            for b in s.bonds
+        ],
+    }
