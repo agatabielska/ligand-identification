@@ -168,7 +168,10 @@ def show_intensity_histogram(values: np.ndarray, title: str, nbins: int = 50) ->
 # STREAMLIT APP
 # ============================================================================
 
-st.set_page_config(layout="wide", page_title="3D Probability Visualizer")
+try:
+    st.set_page_config(layout="wide", page_title="3D Probability Visualizer")
+except st.errors.StreamlitAPIException:
+    pass
 
 st.title("3D Probability Data Visualizer")
 st.markdown("Upload a raw blob (`data/cryoem_blobs`) or a preprocessed file (`data/*_transform_*`); its kind is recognised automatically")

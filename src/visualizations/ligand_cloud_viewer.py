@@ -1,0 +1,603 @@
+"""Interactive 3D Ligand Chemical Structure & 5-Point-Cloud Synchronized Viewer.
+
+Can be launched via the multi-page entry point:
+    uv run streamlit run src/visualizations/app.py
+or standalone:
+    uv run streamlit run src/visualizations/ligand_cloud_viewer.py
+"""
+
+from __future__ import annotations
+
+import base64
+import random
+import sys
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.visualizations.chemistry import (
+    AlignedLigand,
+    align_ligand_to_density,
+    fetch_ligand_2d_svg,
+    fetch_ligand_structure,
+)
+from src.visualizations.data_index import (
+    CLOUD_SPEC_BY_KEY,
+    CLOUD_SPECS,
+    VOXEL_SIZE_ANGSTROM,
+    CloudData,
+    DatasetCatalog,
+    build_or_load_catalog,
+    load_cloud,
+    load_dense_zyx,
+)
+from src.visualizations.desktop_export import build_desktop_bundle_zip
+from src.visualizations.predictions_index import (
+    PredictionsCatalog,
+    load_predictions_catalog,
+)
+from src.visualizations.viewer_builder import build_viewer_html
+
+try:
+    st.set_page_config(
+        layout="wide",
+        page_title="Ligand & 5-Cloud Viewer",
+        page_icon="🧬",
+    )
+except st.errors.StreamlitAPIException:
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Cached resource & data loaders
+# ---------------------------------------------------------------------------
+
+@st.cache_resource(show_spinner="Indexing 5 point-cloud datasets...")
+def get_dataset_catalog() -> DatasetCatalog:
+    return build_or_load_catalog()
+
+
+@st.cache_resource(show_spinner="Loading model prediction CSVs...")
+def get_predictions_catalog() -> PredictionsCatalog:
+    return load_predictions_catalog()
+
+
+@st.cache_data(max_entries=128, show_spinner=False)
+def get_aligned_ligand(
+    sample_id: str,
+    pdb_id: str,
+    chain: str,
+    resseq: str,
+    comp_id: str,
+    ref_density_path: str,
+) -> AlignedLigand:
+    struct = fetch_ligand_structure(sample_id, pdb_id, chain, resseq, comp_id)
+    dense_zyx = load_dense_zyx(Path(ref_density_path))
+    return align_ligand_to_density(struct, dense_zyx)
+
+
+@st.cache_data(max_entries=256, show_spinner=False)
+def get_cloud_cached(
+    path_str: str,
+    cloud_key: str,
+    floor_frac: float,
+    max_points: int,
+) -> CloudData:
+    return load_cloud(
+        Path(path_str),
+        cloud_key=cloud_key,
+        floor_frac=floor_frac,
+        max_points=max_points,
+    )
+
+
+@st.cache_data(max_entries=256, show_spinner=False)
+def get_2d_svg_cached(comp_id: str) -> str | None:
+    return fetch_ligand_2d_svg(comp_id)
+
+
+def _style_pred_cell(val: Any) -> str:
+    s = str(val)
+    if s.startswith("✓"):
+        return "background-color: rgba(34, 197, 94, 0.16); color: #15803d; font-weight: 600;"
+    if s.startswith("✗"):
+        return "background-color: rgba(239, 68, 68, 0.14); color: #b91c1c; font-weight: 600;"
+    return "color: #94a3b8;"
+
+
+# ---------------------------------------------------------------------------
+# Main Page
+# ---------------------------------------------------------------------------
+
+def render_page() -> None:
+    catalog = get_dataset_catalog()
+    preds = get_predictions_catalog()
+
+    if len(catalog) == 0:
+        st.error(
+            "No `.npz` blob files were found in the configured dataset directories. "
+            "Check the paths in the sidebar or set `LIGAND_VIZ_*_DIR` environment variables."
+        )
+        return
+
+    # ------------------------------------------------------------------
+    # Sidebar Controls
+    # ------------------------------------------------------------------
+    with st.sidebar:
+        st.markdown("### 🧬 Ligand & 5-Cloud Viewer")
+        presentation_mode = st.toggle(
+            "Presentation Mode",
+            value=False,
+            help="Hides model prediction tables, CSV filters, and tile badges for clean demos and figures.",
+        )
+
+        st.divider()
+        st.markdown("#### 1. Search & Filter Ligand")
+
+        has_preds = len(preds.sample_ids) > 0
+        scope_options = (
+            [f"Evaluated Test Set ({len(preds.sample_ids):,})", f"All Ligands ({len(catalog):,})"]
+            if has_preds
+            else [f"All Ligands ({len(catalog):,})"]
+        )
+        scope = st.radio("Dataset scope", scope_options, index=0)
+        in_test_scope = has_preds and scope.startswith("Evaluated Test Set")
+
+        search_q = st.text_input(
+            "Search filename / PDB / ligand",
+            placeholder="e.g. 7R46, ATP, 3JD4_D_603_NAI",
+        ).strip()
+
+        # Model/Dataset disagreement filters (Test Set only, hidden in Presentation Mode)
+        pred_objective = "val_acc"
+        pred_allowed: set[str] | None = None
+        if in_test_scope:
+            pred_allowed = set(preds.sample_ids)
+            if not presentation_mode:
+                with st.expander("Model & Dataset Comparison Filter", expanded=True):
+                    pred_objective = st.radio(
+                        "Checkpoint objective",
+                        preds.available_objectives,
+                        horizontal=True,
+                        key="pred_objective",
+                    )
+                    preset_map = {
+                        "All evaluated test ligands": "all",
+                        "Dataset disagreement (same model: ✓ vs ✗ across TU/TP/UP)": "dataset_disagreement",
+                        "Model disagreement (same dataset: ✓ vs ✗ across models)": "model_disagreement",
+                        "Custom: Model/Dataset A ✓ AND B ✗": "a_correct_b_wrong",
+                        "Any disagreement (at least one ✓ and one ✗)": "any_disagreement",
+                        "All models wrong (hardest ligands)": "all_wrong",
+                        "All models right": "all_correct",
+                    }
+                    preset_label = st.selectbox(
+                        "Outcome filter",
+                        list(preset_map.keys()),
+                        index=0,
+                    )
+                    preset_key = preset_map[preset_label]
+
+                    run_a_id = None
+                    run_b_id = None
+                    if preset_key == "a_correct_b_wrong":
+                        obj_runs = preds.runs_for(objective=pred_objective)
+                        run_labels = [r.short_label for r in obj_runs]
+                        run_id_by_label = {r.short_label: r.run_id for r in obj_runs}
+                        default_a = next(
+                            (i for i, lbl in enumerate(run_labels) if lbl == "MinkLoc (UP)"), 0
+                        )
+                        default_b = next(
+                            (i for i, lbl in enumerate(run_labels) if lbl == "MinkLoc (TU)"),
+                            min(1, len(run_labels) - 1),
+                        )
+                        lbl_a = st.selectbox("Correct on (✓)", run_labels, index=default_a)
+                        lbl_b = st.selectbox("Wrong on (✗)", run_labels, index=default_b)
+                        run_a_id = run_id_by_label[lbl_a]
+                        run_b_id = run_id_by_label[lbl_b]
+
+                    pred_allowed = preds.filter_samples(
+                        objective=pred_objective,
+                        preset=preset_key,
+                        run_a_id=run_a_id,
+                        run_b_id=run_b_id,
+                    )
+
+        # Metadata filters
+        fc1, fc2 = st.columns(2)
+        with fc1:
+            comp_filter = st.selectbox("Ligand code", ["All"] + catalog.comp_ids, index=0)
+        with fc2:
+            class_filter = st.selectbox("Mapped class", ["All"] + catalog.mapped_classes, index=0)
+
+        split_filter = "All"
+        if not in_test_scope and catalog.splits:
+            split_filter = st.selectbox("Folder split", ["All"] + catalog.splits, index=0)
+
+        # Compute filtered candidate list
+        candidates = catalog.sample_ids
+        if pred_allowed is not None:
+            candidates = [s for s in candidates if s in pred_allowed]
+        if comp_filter != "All":
+            candidates = [s for s in candidates if catalog.entries[s]["comp_id"] == comp_filter]
+        if class_filter != "All":
+            candidates = [s for s in candidates if catalog.entries[s]["mapped_class"] == class_filter]
+        if split_filter != "All":
+            candidates = [s for s in candidates if catalog.entries[s]["split"] == split_filter]
+        if search_q:
+            q_low = search_q.lower()
+            candidates = [
+                s
+                for s in candidates
+                if q_low in s.lower() or q_low in catalog.entries[s]["mapped_class"].lower()
+            ]
+
+        st.caption(f"Matching ligands: **{len(candidates):,}**")
+
+        if not candidates:
+            st.warning("No ligands match the current filters. Try clearing search or changing filter.")
+            return
+
+        # Keep selected sample stable across widget reruns
+        if "selected_sample_id" not in st.session_state or st.session_state.selected_sample_id not in candidates:
+            # Prefer a rich organic test ligand as initial default when available
+            preferred = next(
+                (s for s in ("3JD4_D_603_NAI", "7R46_j_101_LMT", "5FWK_A_725_ATP") if s in candidates),
+                candidates[0],
+            )
+            st.session_state.selected_sample_id = preferred
+
+        cur_idx = candidates.index(st.session_state.selected_sample_id)
+
+        nav1, nav2, nav3 = st.columns(3)
+        if nav1.button("◀ Prev", width="stretch"):
+            st.session_state.selected_sample_id = candidates[(cur_idx - 1) % len(candidates)]
+            st.rerun()
+        if nav2.button("🎲 Rand", width="stretch"):
+            st.session_state.selected_sample_id = random.choice(candidates)
+            st.rerun()
+        if nav3.button("Next ▶", width="stretch"):
+            st.session_state.selected_sample_id = candidates[(cur_idx + 1) % len(candidates)]
+            st.rerun()
+
+        # Windowed dropdown so Streamlit stays snappy even with 66,557 items
+        max_dropdown = 500
+        if len(candidates) <= max_dropdown:
+            dropdown_opts = candidates
+        else:
+            half = max_dropdown // 2
+            start = max(0, min(cur_idx - half, len(candidates) - max_dropdown))
+            dropdown_opts = candidates[start : start + max_dropdown]
+            if st.session_state.selected_sample_id not in dropdown_opts:
+                dropdown_opts = [st.session_state.selected_sample_id] + dropdown_opts
+
+        selected_id = st.selectbox(
+            "Select ligand",
+            options=dropdown_opts,
+            index=dropdown_opts.index(st.session_state.selected_sample_id),
+            format_func=lambda sid: f"{sid}  ({catalog.entries[sid]['mapped_class']})",
+        )
+        if selected_id != st.session_state.selected_sample_id:
+            st.session_state.selected_sample_id = selected_id
+            st.rerun()
+        if len(candidates) > max_dropdown:
+            st.caption(f"Showing {len(dropdown_opts)} of {len(candidates):,} — use Search above to jump directly.")
+
+        # ------------------------------------------------------------------
+        # View Mode & Styling
+        # ------------------------------------------------------------------
+        st.divider()
+        st.markdown("#### 2. View Layout")
+        view_mode = st.radio(
+            "Viewport mode",
+            ["5-View Synchronized Grid", "Single View"],
+            index=0,
+        )
+        is_five_view = view_mode == "5-View Synchronized Grid"
+
+        layout_key = "grid"
+        single_cloud_key = "thresholded"
+        if is_five_view:
+            layout_label = st.radio(
+                "5-View arrangement",
+                ["2 + 3 Grid (Raw top / 2000-pt bottom)", "1 × 5 Horizontal Strip"],
+                index=0,
+            )
+            layout_key = "strip" if "Strip" in layout_label else "grid"
+        else:
+            cloud_choices = {spec.label: spec.key for spec in CLOUD_SPECS}
+            cloud_choices["Chemical Structure Only (No Cloud)"] = "none"
+            chosen_lbl = st.selectbox("Background point cloud", list(cloud_choices.keys()), index=1)
+            single_cloud_key = cloud_choices[chosen_lbl]
+
+        st.divider()
+        st.markdown("#### 3. Chemical Structure")
+        chem_rep_map = {
+            "Ball & Stick": "ball_and_stick",
+            "Sticks (Licorice)": "sticks",
+            "Space-filling (VdW)": "vdw",
+            "Wireframe": "wireframe",
+        }
+        chem_rep = chem_rep_map[st.selectbox("Representation", list(chem_rep_map.keys()), index=0)]
+        carbon_map = {
+            "Dark Slate": "slate",
+            "PyMOL Green": "green",
+            "Light Silver": "silver",
+            "Cyan": "cyan",
+        }
+        carbon_color = carbon_map[st.selectbox("Carbon color", list(carbon_map.keys()), index=0)]
+        c_t1, c_t2 = st.columns(2)
+        show_molecule = c_t1.checkbox("Show molecule", value=True)
+        show_labels = c_t2.checkbox("Atom labels", value=False)
+        c_t3, c_t4 = st.columns(2)
+        show_hydrogens = c_t3.checkbox("Hydrogens", value=False)
+        show_box = c_t4.checkbox("Voxel box", value=False)
+
+        st.divider()
+        st.markdown("#### 4. Point Cloud (Background)")
+        cloud_mode_map = {
+            "Points (Fast GPU)": "points",
+            "Lit Spheres": "spheres",
+            "Smoothed Isosurface": "isosurface",
+        }
+        cloud_mode = cloud_mode_map[st.radio("Cloud rendering", list(cloud_mode_map.keys()), index=0)]
+
+        cmap_map = {
+            "Ice / Cyan": "ice",
+            "Viridis": "viridis",
+            "Plasma": "plasma",
+            "Cividis": "cividis",
+            "Inferno": "inferno",
+            "Coolwarm": "coolwarm",
+            "Slate / Gray": "slate",
+        }
+        colormap = cmap_map[st.selectbox("Density colormap", list(cmap_map.keys()), index=0)]
+        cloud_opacity = st.slider("Cloud opacity", 0.05, 1.0, 0.65, 0.05)
+        density_alpha = st.checkbox(
+            "Density-weighted opacity",
+            value=True,
+            help="Makes low-density background noise faint so the chemical structure remains clearly visible inside raw blobs.",
+        )
+        floor_pct = st.slider(
+            "Display floor (% of max density)",
+            0.0,
+            50.0,
+            0.0,
+            1.0,
+            help="Hides low-density voxels below this fraction of each cloud's max (display only).",
+        )
+        point_size = st.slider("Point size", 1.5, 10.0, 4.5, 0.5) if cloud_mode == "points" else 4.5
+        sphere_radius = st.slider("Sphere radius (Å)", 0.05, 0.35, 0.14, 0.01) if cloud_mode == "spheres" else 0.14
+        raw_cap_map = {"20,000 pts": 20000, "50,000 pts (Recommended)": 50000, "100,000 pts": 100000, "All points": 0}
+        raw_max_points = raw_cap_map[
+            st.selectbox(
+                "Raw cloud display cap",
+                list(raw_cap_map.keys()),
+                index=1,
+                help="Thins dense raw blobs (>100k voxels) for display only; sparse 2000-pt clouds always show every point.",
+            )
+        ]
+
+        st.divider()
+        st.markdown("#### 5. Canvas & Paths")
+        theme_label = st.radio("Canvas background", ["Light (Papers/Slides)", "Dark"], horizontal=True, index=0)
+        theme = "dark" if theme_label == "Dark" else "light"
+        default_h = 720 if is_five_view else 640
+        viewport_height = st.slider("Viewer height (px)", 480, 960, default_h, 20)
+
+        with st.expander("Dataset directories & cache"):
+            for spec in CLOUD_SPECS:
+                d = catalog.dirs[spec.key]
+                status = "✅" if d.exists() else "❌"
+                st.caption(f"{status} **{spec.short_label}**: `{d}`")
+            if st.button("Rebuild dataset index", width="stretch"):
+                build_or_load_catalog(force_rebuild=True)
+                st.cache_resource.clear()
+                st.rerun()
+
+    # ------------------------------------------------------------------
+    # Load Selected Ligand Structure + Point Clouds
+    # ------------------------------------------------------------------
+    entry = catalog.entries[selected_id]
+    pdb_id = entry["pdb_id"]
+    chain = entry["chain"]
+    resseq = entry["resseq"]
+    comp_id = entry["comp_id"]
+    mapped_class = entry["mapped_class"]
+
+    ref_path = catalog.resolve_path(selected_id, "no_threshold") or catalog.resolve_path(selected_id, "thresholded")
+    aligned: AlignedLigand | None = None
+    chem_error: str | None = None
+    if ref_path is not None:
+        try:
+            with st.spinner(f"Fetching & aligning real PDB structure for {selected_id}..."):
+                aligned = get_aligned_ligand(selected_id, pdb_id, chain, resseq, comp_id, str(ref_path))
+        except Exception as exc:
+            chem_error = str(exc)
+
+    # Load all 5 clouds (fast cached load)
+    loaded_clouds: dict[str, CloudData] = {}
+    cloud_paths: dict[str, Path | None] = {}
+    for spec in CLOUD_SPECS:
+        p = catalog.resolve_path(selected_id, spec.key)
+        cloud_paths[spec.key] = p
+        if p is not None and p.exists():
+            cap = raw_max_points if spec.is_raw else 0
+            loaded_clouds[spec.key] = get_cloud_cached(str(p), spec.key, floor_pct / 100.0, cap)
+
+    shape_xyz = next(iter(loaded_clouds.values())).shape_xyz if loaded_clouds else (60, 60, 60)
+
+    # Header bar
+    chem_title = aligned.structure.metadata.name if aligned else comp_id
+    st.markdown(f"### `{selected_id}` — {chem_title}")
+    meta_bits = [
+        f"**PDB**: [{pdb_id}](https://www.rcsb.org/structure/{pdb_id})",
+        f"**Chain**: `{chain}`",
+        f"**Res**: `{resseq}`",
+        f"**Ligand**: [{comp_id}](https://www.rcsb.org/ligand/{comp_id})",
+        f"**Class**: `{mapped_class}`",
+    ]
+    if aligned is not None:
+        shift_ang = tuple(round(v * VOXEL_SIZE_ANGSTROM, 2) for v in aligned.xcorr_shift_voxels_zyx[::-1])
+        src_pretty = {
+            "rcsb_modelserver_auth": "RCSB PDB (experimental)",
+            "rcsb_modelserver_label": "RCSB PDB (experimental)",
+            "rcsb_modelserver_auth_anycomp": "RCSB PDB (experimental)",
+            "rcsb_ccd_ideal": "RCSB CCD (ideal fallback)",
+        }.get(aligned.structure.source, aligned.structure.source)
+        meta_bits.append(f"**Structure**: {src_pretty}")
+        meta_bits.append(
+            f"**Auto-alignment**: {aligned.heavy_in_density_frac*100:.0f}% atoms in density (Δ={shift_ang} Å)"
+        )
+    st.caption("  ·  ".join(meta_bits))
+
+    if chem_error:
+        st.warning(f"Chemical structure could not be fetched ({chem_error}). Showing point clouds only.")
+
+    # Assemble panels for Three.js viewer
+    if is_five_view:
+        panels_list: list[CloudData | None] = [loaded_clouds.get(spec.key) for spec in CLOUD_SPECS]
+        export_name = f"{selected_id}_5views_{cloud_mode}"
+    else:
+        if single_cloud_key == "none":
+            panels_list = [None]
+            export_name = f"{selected_id}_molecule"
+        else:
+            panels_list = [loaded_clouds.get(single_cloud_key)]
+            export_name = f"{selected_id}_{single_cloud_key}_{cloud_mode}"
+
+    dataset_badges = (
+        preds.get_dataset_badges(selected_id, objective=pred_objective)
+        if (not presentation_mode and selected_id in preds.sample_id_set)
+        else {}
+    )
+
+    viewer_options: dict[str, Any] = {
+        "layout": layout_key,
+        "theme": theme,
+        "chem_rep": chem_rep,
+        "carbon_color": carbon_color,
+        "show_molecule": show_molecule,
+        "show_labels": show_labels,
+        "show_hydrogens": show_hydrogens,
+        "show_box": show_box,
+        "cloud_mode": cloud_mode,
+        "colormap": colormap,
+        "cloud_opacity": cloud_opacity,
+        "density_alpha": density_alpha,
+        "point_size": point_size,
+        "sphere_radius": sphere_radius,
+        "presentation_mode": presentation_mode,
+    }
+
+    html = build_viewer_html(
+        aligned=aligned,
+        clouds=panels_list,
+        shape_xyz=shape_xyz,
+        options=viewer_options,
+        height=viewport_height,
+        export_filename=export_name,
+        dataset_badges=dataset_badges,
+    )
+    components.html(html, height=viewport_height + 10)
+
+    # ------------------------------------------------------------------
+    # Collapsible 2D Structure, Ligand Metadata & Desktop Export Card
+    # ------------------------------------------------------------------
+    with st.expander("🧪 2D Chemical Structure, Ligand Metadata & PyMOL/ChimeraX Export", expanded=not presentation_mode):
+        col_svg, col_info, col_clouds = st.columns([1.1, 1.4, 1.5])
+
+        with col_svg:
+            svg = get_2d_svg_cached(comp_id)
+            if svg:
+                b64_svg = base64.b64encode(svg.encode("utf-8")).decode("ascii")
+                st.markdown(
+                    f'<div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:10px;text-align:center;">'
+                    f'<img src="data:image/svg+xml;base64,{b64_svg}" style="max-width:100%;max-height:210px;" />'
+                    f'<div style="font-size:11px;color:#64748b;margin-top:4px;">2D Chemical Diagram ({comp_id})</div>'
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.info(f"2D diagram unavailable for `{comp_id}`.")
+
+        with col_info:
+            if aligned is not None:
+                m = aligned.structure.metadata
+                heavy_n = sum(1 for a in aligned.structure.atoms if a.element != "H")
+                st.markdown(f"**Name:** {m.name}")
+                if m.formula:
+                    st.markdown(f"**Formula:** `{m.formula}`")
+                if m.formula_weight:
+                    st.markdown(f"**Molecular weight:** {m.formula_weight:.2f} Da")
+                st.markdown(
+                    f"**Geometry:** {len(aligned.structure.atoms)} atoms ({heavy_n} heavy), "
+                    f"{len(aligned.structure.bonds)} bonds (`{aligned.structure.bonds_source}`)"
+                )
+            st.markdown(
+                f"**Voxel grid:** `{shape_xyz[0]} × {shape_xyz[1]} × {shape_xyz[2]}` voxels "
+                f"(`{shape_xyz[0]*VOXEL_SIZE_ANGSTROM:.1f} × {shape_xyz[1]*VOXEL_SIZE_ANGSTROM:.1f} × "
+                f"{shape_xyz[2]*VOXEL_SIZE_ANGSTROM:.1f}` Å at 0.2 Å/voxel)"
+            )
+            in_eval = "✅ In evaluated test set (13,172)" if selected_id in preds.sample_id_set else "Not in CSV test set"
+            st.markdown(f"**Evaluation status:** {in_eval}  ·  **Ajurga split:** `{entry['split'] or 'n/a'}`")
+
+        with col_clouds:
+            cloud_summary = []
+            for spec in CLOUD_SPECS:
+                c = loaded_clouds.get(spec.key)
+                if c is not None:
+                    cloud_summary.append(
+                        {
+                            "Point Cloud": spec.label,
+                            "Total Pts": f"{c.total_nonzero:,}",
+                            "Displayed": f"{c.displayed_count:,}",
+                            "Density Range": f"[{c.vmin:.3f}, {c.vmax:.3f}]",
+                        }
+                    )
+            if cloud_summary:
+                st.dataframe(pd.DataFrame(cloud_summary), hide_index=True, width="stretch")
+
+            if aligned is not None:
+                if st.button("📦 Prepare PyMOL / ChimeraX Bundle (.zip)", width="stretch"):
+                    with st.spinner("Generating aligned CIF, MRC maps, PDB clouds & scripts..."):
+                        zip_bytes = build_desktop_bundle_zip(selected_id, aligned, cloud_paths, loaded_clouds)
+                    st.download_button(
+                        label="⬇️ Download ZIP (PyMOL .pml + ChimeraX .cxc)",
+                        data=zip_bytes,
+                        file_name=f"{selected_id}_pymol_chimerax_bundle.zip",
+                        mime="application/zip",
+                        width="stretch",
+                    )
+
+    # ------------------------------------------------------------------
+    # Hideable Model Prediction Comparison Panel (from checkpoint_predictions/*.csv)
+    # ------------------------------------------------------------------
+    if not presentation_mode and selected_id in preds.sample_id_set:
+        st.divider()
+        st.markdown(f"#### 📊 Model Performance Comparison (`{pred_objective}`) — True class: `{preds.true_classes.get(selected_id, '')}`")
+        st.caption(
+            "Comparing how each model architecture performed across the **TU** (Thresholded Uniform), "
+            "**TP** (Thresholded Probabilistic), and **UP** (Unthresholded Probabilistic) point-cloud datasets. "
+            "Toggle **Presentation Mode** in the sidebar to hide this section."
+        )
+        mat = preds.get_sample_matrix(selected_id, objective=pred_objective)
+        if not mat.empty:
+            st.dataframe(mat.style.map(_style_pred_cell), width="stretch")
+
+        with st.expander("Full prediction details (all objectives & models)"):
+            full_df = preds.get_sample_rows(selected_id, objective=None)
+            if not full_df.empty:
+                full_df["Certainty"] = (full_df["Certainty"] * 100.0).map(lambda x: f"{x:.1f}%")
+                st.dataframe(full_df, hide_index=True, width="stretch")
+    elif not presentation_mode and in_test_scope:
+        st.info("This ligand has no prediction CSV rows.")
+
+
+render_page()
