@@ -4,7 +4,6 @@
 /data/*.npz
 /data/*.zip
 /data/*.tar*
-/data/ligand_mapping.csv
 /data/xray_holdout.csv
 /data/xray_train.csv
 /.venv/

@@ -1,8 +1,8 @@
 #!/usr/bin/bash
 
 # Get Common Ligands Script
-# Identifies ligands with 100 or more total files across cryoem_blobs and xray_blobs
-# Outputs a list of common ligands to common_ligands.txt
+# Identifies mapped ligand classes with enough files in cryoem_blobs
+# Outputs the raw ligand codes for those classes to ligand_groups.txt
 
 
 # Get script directory
@@ -11,6 +11,7 @@ SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/"
 # Configuration
 CRYOEM_DIR="${SCRIPT_DIR}../../data/cryoem_blobs"
 OUTPUT_FILE="${SCRIPT_DIR}../../data/ligand_groups.txt"
+MAPPING_FILE="${SCRIPT_DIR}../../data/ligand_mapping.csv"
 THRESHOLD=50
 
 # Colors for output
@@ -23,7 +24,7 @@ NC='\033[0m' # No Color
 echo "=========================================="
 echo "Get Common Ligands Script"
 echo "=========================================="
-echo "Threshold: >= $THRESHOLD files"
+echo "Threshold: >= $THRESHOLD files per mapped class"
 echo "Script directory: $SCRIPT_DIR"
 
 # Change to script directory
@@ -32,6 +33,10 @@ cd "$SCRIPT_DIR"
 # Validate inputs
 if [[ ! -d "$CRYOEM_DIR" ]]; then
     echo -e "${RED}❌ Error: CryoEM directory not found: $CRYOEM_DIR${NC}"
+    exit 1
+fi
+if [[ ! -f "$MAPPING_FILE" ]]; then
+    echo -e "${RED}❌ Error: Ligand mapping file not found: $MAPPING_FILE${NC}"
     exit 1
 fi
 
@@ -83,7 +88,9 @@ echo -e "\n${BLUE}[2/3] Counting files in CryoEM ligand folders...${NC}"
 
 # Create temporary file for counting
 TEMP_COUNT_FILE=$(mktemp)
-trap "rm -f $TEMP_COUNT_FILE" EXIT
+TEMP_CLASS_FILE=$(mktemp)
+TEMP_SUMMARY_FILE=$(mktemp)
+trap 'rm -f "$TEMP_COUNT_FILE" "$TEMP_CLASS_FILE" "$TEMP_SUMMARY_FILE"' EXIT
 
 # Count files in CryoEM directory
 if [[ -d "$CRYOEM_DIR" ]]; then
@@ -117,35 +124,74 @@ else
 fi
 
 
-echo -e "\n${BLUE}[3/3] Filtering common ligands (>= $THRESHOLD files)...${NC}"
+echo -e "\n${BLUE}[3/3] Filtering common mapped classes (>= $THRESHOLD files)...${NC}"
 
-# Remove $OUTPUT_FILE if it exists
-if [[ -f "$OUTPUT_FILE" ]]; then
-    rm "$OUTPUT_FILE"
+if ! python3 - "$TEMP_COUNT_FILE" "$MAPPING_FILE" "$OUTPUT_FILE" "$TEMP_CLASS_FILE" "$THRESHOLD" > "$TEMP_SUMMARY_FILE" << 'EOF'
+import csv
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+counts_file = Path(sys.argv[1])
+mapping_file = Path(sys.argv[2])
+output_file = Path(sys.argv[3])
+class_file = Path(sys.argv[4])
+threshold = int(sys.argv[5])
+
+with mapping_file.open(newline="") as file:
+    mapping = {
+        row["ligand"]: row["cluster_name"]
+        for row in csv.DictReader(file)
+        if row.get("ligand") and row.get("cluster_name")
+    }
+
+class_counts = defaultdict(int)
+class_ligands = defaultdict(list)
+with counts_file.open() as file:
+    for line in file:
+        ligand, count = line.split()
+        cluster = mapping.get(ligand, ligand)
+        class_counts[cluster] += int(count)
+        class_ligands[cluster].append(ligand)
+
+sorted_classes = sorted(class_counts.items(), key=lambda item: (-item[1], item[0]))
+common_classes = [
+    (cluster, count)
+    for cluster, count in sorted_classes
+    if count >= threshold
+]
+
+with output_file.open("w") as file:
+    for cluster, _ in common_classes:
+        for ligand in sorted(class_ligands[cluster]):
+            file.write(f"{ligand}\n")
+
+with class_file.open("w") as file:
+    for cluster, count in common_classes:
+        ligands = ",".join(sorted(class_ligands[cluster]))
+        file.write(f"{cluster}\t{count}\t{ligands}\n")
+
+with Path("/tmp/common_ligands_report.txt").open("w") as file:
+    file.write(f"Mapped classes with >= {threshold} files:\n")
+    file.write("====================================\n")
+    for cluster, count in common_classes:
+        file.write(f"  {cluster}: {count} files\n")
+
+print(len(common_classes), len(class_counts))
+EOF
+then
+    echo -e "${RED}❌ Failed to count mapped ligand classes${NC}"
+    exit 1
 fi
-# Filter ligands with count >= threshold and save to output file
-> "$OUTPUT_FILE"
-COMMON_COUNT=0
-TOTAL_LIGANDS=$(wc -l < "$TEMP_COUNT_FILE")
-
-echo "Ligands with >= $THRESHOLD files:" > /tmp/common_ligands_report.txt
-echo "================================" >> /tmp/common_ligands_report.txt
-
-while read -r ligand_name count; do
-    if [[ $count -ge $THRESHOLD ]]; then
-        echo "$ligand_name" >> "$OUTPUT_FILE"
-        echo "  $ligand_name: $count files" >> /tmp/common_ligands_report.txt
-        ((COMMON_COUNT++))
-    fi
-done < <(sort -k2 -n -r "$TEMP_COUNT_FILE")
+read COMMON_COUNT TOTAL_LIGANDS < "$TEMP_SUMMARY_FILE"
 
 echo -e "\n=========================================="
 echo -e "${GREEN}✓ Analysis complete!${NC}"
 echo ""
 echo "Statistics:"
-echo "  Total unique ligands: $TOTAL_LIGANDS"
-echo "  Common ligands (>= $THRESHOLD files): $COMMON_COUNT"
-echo "  Rare ligands (< $THRESHOLD files): $((TOTAL_LIGANDS - COMMON_COUNT))"
+echo "  Total mapped classes: $TOTAL_LIGANDS"
+echo "  Common mapped classes (>= $THRESHOLD files): $COMMON_COUNT"
+echo "  Rare mapped classes (< $THRESHOLD files): $((TOTAL_LIGANDS - COMMON_COUNT))"
 echo ""
 echo "Output files:"
 echo "  Common ligands list: $(realpath "$OUTPUT_FILE")"
@@ -153,13 +199,12 @@ echo "  Detailed report: /tmp/common_ligands_report.txt"
 echo ""
 
 if [[ $COMMON_COUNT -gt 0 ]]; then
-    echo -e "${BLUE}Common ligands (sorted by count):${NC}"
-    while read -r ligand; do
-        count=$(grep "^${ligand} " "$TEMP_COUNT_FILE" | awk '{print $2}')
-        echo "  $ligand ($count files)"
-    done < "$OUTPUT_FILE"
+    echo -e "${BLUE}Common mapped classes (sorted by count):${NC}"
+    while IFS=$'\t' read -r cluster count ligands; do
+        echo "  $cluster ($count files; ligand codes: $ligands)"
+    done < "$TEMP_CLASS_FILE"
 else
-    echo -e "${YELLOW}No ligands have >= $THRESHOLD files!${NC}"
+    echo -e "${YELLOW}No mapped classes have >= $THRESHOLD files!${NC}"
 fi
 
 echo "=========================================="

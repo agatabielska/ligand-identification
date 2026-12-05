@@ -31,6 +31,11 @@ uv run -m src.scripts.preprocess \
   --raw-data-dir cryoem_blobs \
   --output-folder data/thresholded \
   --transform-stack probabilistic
+
+uv run -m src.scripts.preprocess \
+  --raw-data-dir cryoem_blobs \
+  --output-folder data/thresholded \
+  --transform-stack uniform
 ```
 
 ### Unthresholded data
