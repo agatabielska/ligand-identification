@@ -316,12 +316,14 @@ class PredictionsCatalog:
         self,
         class_name: str,
         objective: str = "val_acc",
+        datasets: Iterable[str] | None = None,
     ) -> dict:
-        """Compute per-run accuracy, mean rank, top confusions, and per-sample accuracy for one class."""
+        """Compute per-run accuracy, mean rank, all confusions, and per-error records for one class."""
         class_sids = [sid for sid in self.sample_ids if self.true_classes.get(sid) == class_name]
-        obj_runs = self.runs_for(objective=objective)
+        obj_runs = self.runs_for(objective=objective, datasets=datasets)
         per_run_rows = []
         confusion_counts: dict[str, int] = {}
+        errors_by_predicted: dict[str, list[dict]] = {}
         total_errors = 0
         sample_correct_sum: dict[str, int] = {sid: 0 for sid in class_sids}
         sample_run_cnt: dict[str, int] = {sid: 0 for sid in class_sids}
@@ -347,6 +349,16 @@ class PredictionsCatalog:
                 else:
                     total_errors += 1
                     confusion_counts[pred_cls] = confusion_counts.get(pred_cls, 0) + 1
+                    errors_by_predicted.setdefault(pred_cls, []).append(
+                        {
+                            "sample_id": sid,
+                            "model": r.model,
+                            "dataset": r.dataset,
+                            "predicted_class": pred_cls,
+                            "certainty": cert,
+                            "true_rank": rank,
+                        }
+                    )
             if n_tot:
                 per_run_rows.append(
                     {
@@ -359,13 +371,16 @@ class PredictionsCatalog:
                     }
                 )
 
+        for err_list in errors_by_predicted.values():
+            err_list.sort(key=lambda d: (-d["certainty"], -d["true_rank"], d["sample_id"]))
+
         top_confusions = [
             {
                 "Confused As": cls,
                 "Error Count": cnt,
                 "Share of Errors (%)": round(100.0 * cnt / max(total_errors, 1), 1),
             }
-            for cls, cnt in sorted(confusion_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+            for cls, cnt in sorted(confusion_counts.items(), key=lambda kv: (-kv[1], kv[0]))
         ]
 
         sample_acc = {
@@ -377,6 +392,7 @@ class PredictionsCatalog:
             "sample_ids": class_sids,
             "per_run_df": pd.DataFrame(per_run_rows),
             "top_confusions_df": pd.DataFrame(top_confusions),
+            "errors_by_predicted": errors_by_predicted,
             "sample_accuracy": sample_acc,
             "total_errors": total_errors,
         }

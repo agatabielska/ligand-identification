@@ -289,6 +289,12 @@ class TestDataAndPredictions(unittest.TestCase):
         self.assertGreater(len(summary["sample_ids"]), 10)
         self.assertFalse(summary["per_run_df"].empty)
         self.assertFalse(summary["top_confusions_df"].empty)
+        self.assertGreater(len(summary["errors_by_predicted"]), 0)
+
+        up_only = preds.get_class_summary("ATP", objective="val_acc", datasets=["UP"])
+        self.assertTrue(set(up_only["per_run_df"]["Dataset"].unique()) <= {"UP"})
+        for err_list in up_only["errors_by_predicted"].values():
+            self.assertTrue(all(e["dataset"] == "UP" for e in err_list))
 
         ccd_atp = fetch_ccd_ideal_structure("ATP")
         ccd_adp = fetch_ccd_ideal_structure("ADP")
@@ -339,9 +345,9 @@ class TestStreamlitAppEndToEnd(unittest.TestCase):
         at = AppTest.from_file("src/visualizations/class_explorer.py", default_timeout=45)
         at.run()
         self.assertEqual(len(at.exception), 0, f"Class Explorer exceptions: {at.exception}")
-        # Clicking inline 'Molecule Only' and 'UP' dataset buttons must sync cleanly without error
+        # Only Section 2 has inline gallery dataset buttons (removed from Section 1 & replaced by checkboxes in Section 3)
         mol_btns = [b for b in at.button if b.label == "Molecule Only"]
-        self.assertGreater(len(mol_btns), 0)
+        self.assertEqual(len(mol_btns), 1)
         mol_btns[0].click().run()
         self.assertEqual(len(at.exception), 0, f"Molecule Only button exception: {at.exception}")
         self.assertEqual(at.session_state["ce_cloud_key"], "none")
@@ -349,10 +355,30 @@ class TestStreamlitAppEndToEnd(unittest.TestCase):
         up_btns[0].click().run()
         self.assertEqual(len(at.exception), 0, f"UP button exception: {at.exception}")
         self.assertEqual(at.session_state["ce_cloud_key"], "unthresholded_probabilistic")
-        cmp_btns = [b for b in at.button if b.label.startswith("Compare")]
+
+        # Section 3 dataset checkboxes filter the performance & confusion tables, and 'All' restores them
+        tu_cb = next(cb for cb in at.checkbox if cb.label == "TU")
+        tu_cb.set_value(False).run()
+        self.assertEqual(len(at.exception), 0)
+        self.assertFalse(at.session_state["ce_ds_TU"])
+        all_btn = next(b for b in at.button if b.label == "All")
+        all_btn.click().run()
+        self.assertEqual(len(at.exception), 0)
+        self.assertTrue(at.session_state["ce_ds_TU"])
+
+        # Clicking per-error-class '🔍 Compare' opens the error-example comparison dialog cleanly
+        cmp_btns = [b for b in at.button if b.label == "🔍 Compare"]
         self.assertGreater(len(cmp_btns), 0)
         cmp_btns[0].click().run()
         self.assertEqual(len(at.exception), 0, f"Confusion dialog exceptions: {at.exception}")
+
+        # Clicking '🔬 Show class' jumps cleanly to the confused class
+        show_btns = [b for b in at.button if b.label == "🔬 Show class"]
+        self.assertGreater(len(show_btns), 0)
+        prev_cls = at.session_state["ce_selected_class"]
+        show_btns[0].click().run()
+        self.assertEqual(len(at.exception), 0, f"Show class jump exception: {at.exception}")
+        self.assertNotEqual(at.session_state["ce_selected_class"], prev_cls)
 
 
 if __name__ == "__main__":

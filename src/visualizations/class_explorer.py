@@ -1,4 +1,4 @@
-"""Class Explorer: inspect canonical 2D/3D chemistry, multi-instance Kabsch-aligned galleries, and confusion profiles."""
+"""Class Explorer: inspect canonical 2D/3D chemistry, Kabsch-aligned galleries, and interactive confusion analysis."""
 
 from __future__ import annotations
 
@@ -21,13 +21,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.visualizations.chemistry import (
     AlignedLigand,
-    align_ligand_to_density,
     apply_rigid_transform_to_cloud,
     apply_rigid_transform_to_ligand,
     compute_rigid_co_orientation,
-    fetch_ccd_ideal_structure,
-    fetch_ligand_2d_svg,
-    fetch_ligand_structure,
     orient_structure_to_cloud,
 )
 from src.visualizations.data_index import (
@@ -35,10 +31,8 @@ from src.visualizations.data_index import (
     CLOUD_SPECS,
     CloudData,
     DatasetCatalog,
-    build_or_load_catalog,
-    load_cloud,
-    load_dense_zyx,
 )
+from src.visualizations.predictions_index import PredictionsCatalog
 from src.visualizations.ui_common import (
     element_legend_html as _element_legend_html,
     get_2d_svg_cached,
@@ -67,13 +61,11 @@ CE_CLOUD_OPTIONS: list[tuple[str, str]] = [
 ]
 CE_CLOUD_KEYS: list[str] = [k for k, _ in CE_CLOUD_OPTIONS]
 CE_CLOUD_LABELS: dict[str, str] = dict(CE_CLOUD_OPTIONS)
-CE_SYNC_WIDGET_KEYS = (
-    "ce_cloud_sidebar",
-    "ce_cloud_sec1",
-    "ce_cloud_sec2",
-    "ce_cloud_sec3",
-    "ce_cloud_dlg",
-)
+DATASET_CODE_TO_CLOUD_KEY = {
+    "TU": "thresholded_uniform",
+    "TP": "thresholded_probabilistic",
+    "UP": "unthresholded_probabilistic",
+}
 
 
 def _ensure_ce_cloud_state() -> str:
@@ -98,17 +90,26 @@ def _set_ce_cloud(ckey: str) -> None:
         st.session_state["ce_cloud_sidebar"] = ckey
 
 
-def _dataset_switcher_bar(widget_key: str, label: str = "Active point-cloud dataset (synced everywhere)") -> str:
-    """Render an inline row of dataset buttons that updates the selected dataset across all sections."""
+def _jump_to_class(target_cls: str) -> None:
+    st.session_state["ce_selected_class"] = target_cls
+
+
+def _select_all_perf_datasets() -> None:
+    for d in ("TU", "TP", "UP"):
+        st.session_state[f"ce_ds_{d}"] = True
+
+
+def _dataset_switcher_bar(widget_key: str, label: str = "Active point-cloud dataset (synced with sidebar)") -> str:
+    """Render an inline row of dataset buttons synchronized with the sidebar."""
     cur = _ensure_ce_cloud_state()
     st.caption(label)
     cols = st.columns(len(CE_CLOUD_OPTIONS))
     for col, (ckey, clbl) in zip(cols, CE_CLOUD_OPTIONS):
         is_active = ckey == cur
         tip = (
-            f"Switch to {CLOUD_SPEC_BY_KEY[ckey].label} across all sections and popouts"
+            f"Switch to {CLOUD_SPEC_BY_KEY[ckey].label} across the gallery and sidebar"
             if ckey in CLOUD_SPEC_BY_KEY
-            else "Show chemical structure only (no point cloud) across all sections"
+            else "Show chemical structure only (no point cloud)"
         )
         col.button(
             clbl,
@@ -122,54 +123,143 @@ def _dataset_switcher_bar(widget_key: str, label: str = "Active point-cloud data
     return st.session_state["ce_cloud_key"]
 
 
-@st.dialog("Class vs. Confused Class — Synchronized 3D Comparison", width="large")
+@st.dialog("Class vs. Confused Class — Error Example Comparison", width="large")
 def open_class_confusion_dialog(
     class_a: str,
     class_b: str,
+    error_records: list[dict[str, Any]],
     viewer_options: dict[str, Any],
-    misclassified_sample_id: str | None,
     catalog: DatasetCatalog,
+    preds: PredictionsCatalog,
+    pred_objective: str,
 ) -> None:
-    """Compare two ligand classes at exact 1:1 Å scale (optionally overlaid on a real misclassified cloud)."""
-    st.markdown(f"### `{class_a}` (True Class) vs. `{class_b}` (Confused As)")
-    st.caption(
-        "Both chemical structures are shown at **exact 1:1 physical Ångström scale** with a **synchronized camera** "
-        "(rotate/zoom/pan either panel) and full **atom hover** (element name & atomic weight)."
+    """Compare true class_a against confused class_b across all real error examples with full stats."""
+    top_l, top_r = st.columns([3.0, 1.2])
+    top_l.markdown(f"### `{class_a}` (True Class) vs. `{class_b}` (Predicted / Confused As)")
+    top_r.button(
+        f"🔬 Show class `{class_b}`",
+        key=f"dlg_show_cls_{class_a}_{class_b}",
+        on_click=_jump_to_class,
+        args=(class_b,),
+        width="stretch",
+        help=f"Close this popout and open `{class_b}` in the Class Explorer.",
     )
 
-    cloud_key = _dataset_switcher_bar("ce_cloud_dlg", label="Point-cloud dataset (updates everywhere)")
-    use_cloud = cloud_key != "none"
+    is_rare_b = class_b.lower() == "rare"
+    selected_err: dict[str, Any] | None = None
+    misclassified_sid: str | None = None
+
+    if error_records:
+        err_idx = st.selectbox(
+            f"Error example ({len(error_records):,} errors where `{class_a}` was predicted as `{class_b}`)",
+            options=list(range(len(error_records))),
+            format_func=lambda i: (
+                f"{error_records[i]['sample_id']} — {error_records[i]['model']} ({error_records[i]['dataset']}) · "
+                f"{error_records[i]['certainty']*100:.1f}% certainty for {class_b} · true rank #{error_records[i]['true_rank']}"
+            ),
+            key=f"dlg_err_pick_{class_a}_{class_b}",
+            help="Switch between all real test ligands of this class that were misclassified as the target error class.",
+        )
+        selected_err = error_records[err_idx]
+        misclassified_sid = selected_err["sample_id"]
+
+        # Full statistics bar for the chosen error example
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(
+            "Model · Dataset",
+            f"{selected_err['model']} · {selected_err['dataset']}",
+            help="The specific model architecture and point-cloud dataset on which this misclassification occurred.",
+        )
+        m2.metric(
+            f"Certainty ({class_b})",
+            f"{selected_err['certainty']*100:.1f}%",
+            help=f"Model's softmax probability assigned to its #1 predicted class (`{class_b}`).",
+        )
+        m3.metric(
+            f"True Rank ({class_a})",
+            f"#{selected_err['true_rank']}",
+            help=f"1-based position of the true class (`{class_a}`) in this model's sorted class probabilities (#1 = correct; lower is better).",
+        )
+        m4.metric(
+            "Total Pair Errors",
+            f"{len(error_records):,}",
+            help=f"Total misclassifications of `{class_a}` as `{class_b}` across the currently selected datasets.",
+        )
+
+    # Point-cloud dataset selector inside popout (defaults to the error's dataset!)
+    default_dlg_cloud = (
+        DATASET_CODE_TO_CLOUD_KEY.get(selected_err["dataset"], "unthresholded_probabilistic")
+        if selected_err
+        else st.session_state.get("ce_cloud_key", "thresholded")
+    )
+    dlg_cloud_state_key = f"dlg_cloud_{class_a}_{class_b}_{misclassified_sid}"
+    if dlg_cloud_state_key not in st.session_state:
+        st.session_state[dlg_cloud_state_key] = default_dlg_cloud
+
+    st.caption("Point cloud shown in both 3D panels:")
+    dcols = st.columns(len(CE_CLOUD_OPTIONS))
+    for dcol, (ckey, clbl) in zip(dcols, CE_CLOUD_OPTIONS):
+        if dcol.button(
+            clbl,
+            key=f"{dlg_cloud_state_key}_btn_{ckey}",
+            type="primary" if st.session_state[dlg_cloud_state_key] == ckey else "secondary",
+            width="stretch",
+        ):
+            st.session_state[dlg_cloud_state_key] = ckey
+            st.rerun()
+    cloud_key = st.session_state[dlg_cloud_state_key]
+
+    # Handle 'rare' predicted class gracefully (still show real error cloud + let user pick comparison structure)
+    compare_code_b = class_b
+    if is_rare_b:
+        st.info(
+            "`rare` is a catch-all bucket of ~1,000 infrequent PDB ligands with no single canonical chemical structure. "
+            "You can inspect the misclassified point cloud below and optionally pick a ligand code to compare against it."
+        )
+        fallback = next((c for c in ("NAG", "ATP", "LMT", "CLR") if c in catalog.comp_ids and c != class_a), catalog.comp_ids[0])
+        compare_code_b = st.selectbox(
+            "Comparison structure for right panel",
+            catalog.comp_ids,
+            index=catalog.comp_ids.index(fallback),
+            key=f"dlg_rare_cmp_{class_a}",
+        )
+
+    use_cloud = cloud_key != "none" and misclassified_sid is not None
     chosen_cloud: CloudData | None = None
     shape_xyz = (60, 60, 60)
-
-    if misclassified_sample_id is not None and use_cloud:
-        p = catalog.resolve_path(misclassified_sample_id, cloud_key)
+    if use_cloud and misclassified_sid is not None:
+        p = catalog.resolve_path(misclassified_sid, cloud_key)
         if p is not None and p.exists():
             spec = CLOUD_SPEC_BY_KEY[cloud_key]
             chosen_cloud = get_cloud_cached(str(p), cloud_key, 0.0, 40000 if spec.is_raw else 0)
             shape_xyz = chosen_cloud.shape_xyz
 
     try:
-        if use_cloud and chosen_cloud is not None and misclassified_sample_id is not None:
-            e = catalog.entries[misclassified_sample_id]
-            ref_p = catalog.resolve_path(misclassified_sample_id, "no_threshold") or catalog.resolve_path(misclassified_sample_id, "thresholded")
-            al_a = get_aligned_ligand(misclassified_sample_id, e["pdb_id"], e["chain"], e["resseq"], e["comp_id"], str(ref_p))
+        if misclassified_sid is not None and misclassified_sid in catalog.entries:
+            e = catalog.entries[misclassified_sid]
+            ref_p = catalog.resolve_path(misclassified_sid, "no_threshold") or catalog.resolve_path(misclassified_sid, "thresholded")
+            al_a = get_aligned_ligand(misclassified_sid, e["pdb_id"], e["chain"], e["resseq"], e["comp_id"], str(ref_p))
             heavy_a = np.array([c for a, c in zip(al_a.structure.atoms, al_a.coords_xyz) if a.element.upper() != "H"], dtype=np.float64)
-            ref_ctr = heavy_a.mean(axis=0) if len(heavy_a) else chosen_cloud.coords_xyz.mean(axis=0)
-            s_b = get_ccd_structure_cached(class_b)
-            al_b = orient_structure_to_cloud(s_b, chosen_cloud.coords_xyz, chosen_cloud.values, target_center_xyz=ref_ctr, auto_rotate=True)
-            clouds_list: list[CloudData | None] = [chosen_cloud, chosen_cloud]
-            sub_a = f"Real `{misclassified_sample_id}` · {chosen_cloud.label}"
-            sub_b = f"CCD ideal · {al_b.heavy_in_density_frac*100:.0f}% atoms ≤1.2 Å of cloud"
+            ref_ctr = heavy_a.mean(axis=0) if len(heavy_a) else (chosen_cloud.coords_xyz.mean(axis=0) if chosen_cloud is not None else np.zeros(3))
+            s_b = get_ccd_structure_cached(compare_code_b)
+            if chosen_cloud is not None:
+                al_b = orient_structure_to_cloud(s_b, chosen_cloud.coords_xyz, chosen_cloud.values, target_center_xyz=ref_ctr, auto_rotate=True)
+                clouds_list: list[CloudData | None] = [chosen_cloud, chosen_cloud]
+                sub_a = f"{misclassified_sid} · {chosen_cloud.label} ({chosen_cloud.displayed_count:,} pts)"
+                sub_b = f"CCD ideal · {al_b.heavy_in_density_frac*100:.0f}% atoms ≤1.2 Å of cloud"
+            else:
+                al_b = orient_structure_to_cloud(s_b, heavy_a.astype(np.float32), None, target_center_xyz=ref_ctr, auto_rotate=True)
+                clouds_list = [None, None]
+                sub_a = f"{misclassified_sid} · real experimental PDB conformer"
+                sub_b = f"CCD ideal · {al_b.structure.metadata.formula or compare_code_b}"
         else:
             s_a = get_ccd_structure_cached(class_a)
-            s_b = get_ccd_structure_cached(class_b)
-            origin_ctr = np.array([0.0, 0.0, 0.0], dtype=np.float64)
-            al_a = orient_structure_to_cloud(s_a, np.empty((0, 3), np.float32), None, target_center_xyz=origin_ctr, auto_rotate=False)
-            al_b = orient_structure_to_cloud(s_b, np.empty((0, 3), np.float32), None, target_center_xyz=origin_ctr, auto_rotate=False)
+            s_b = get_ccd_structure_cached(compare_code_b)
+            al_a = orient_structure_to_cloud(s_a, np.empty((0, 3), np.float32), None, target_center_xyz=np.zeros(3), auto_rotate=False)
+            al_b = orient_structure_to_cloud(s_b, np.empty((0, 3), np.float32), None, target_center_xyz=np.zeros(3), auto_rotate=False)
             clouds_list = [None, None]
             sub_a = f"CCD ideal · {al_a.structure.metadata.formula or class_a}"
-            sub_b = f"CCD ideal · {al_b.structure.metadata.formula or class_b}"
+            sub_b = f"CCD ideal · {al_b.structure.metadata.formula or compare_code_b}"
 
         dlg_opts = dict(viewer_options)
         dlg_opts["layout"] = "strip"
@@ -179,34 +269,58 @@ def open_class_confusion_dialog(
             clouds=clouds_list,
             shape_xyz=shape_xyz,
             options=dlg_opts,
-            height=450,
-            export_filename=f"class_{class_a}_vs_{class_b}",
+            height=440,
+            export_filename=f"class_{class_a}_vs_{compare_code_b}_{misclassified_sid or 'ideal'}",
             panel_molecules=[al_a, al_b],
-            panel_titles=[f"True Class: {class_a}", f"Confused As: {class_b}"],
+            panel_titles=[f"True: {al_a.structure.comp_id} ({misclassified_sid or class_a})", f"Predicted: {compare_code_b}"],
             panel_subtitles=[sub_a, sub_b],
         )
-        components.html(dlg_html, height=460)
+        components.html(dlg_html, height=450)
 
+        # Side-by-side 2D diagrams + physical size stats
         c_left, c_right = st.columns(2)
-        for col, code, lbl in [(c_left, class_a, f"True Class: {class_a}"), (c_right, class_b, f"Confused As: {class_b}")]:
+        for col, code, lbl in [
+            (c_left, al_a.structure.comp_id, f"True: {al_a.structure.comp_id}"),
+            (c_right, compare_code_b, f"Predicted: {compare_code_b}"),
+        ]:
             svg = get_2d_svg_cached(code)
             with col:
                 if svg:
                     b64 = base64.b64encode(svg.encode("utf-8")).decode("ascii")
                     st.markdown(
                         f'<div style="background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:8px;text-align:center;">'
-                        f'<img src="data:image/svg+xml;base64,{b64}" style="max-width:100%;max-height:140px;" />'
+                        f'<img src="data:image/svg+xml;base64,{b64}" style="max-width:100%;max-height:130px;" />'
                         f'<div style="font-size:11.5px;font-weight:600;color:#334155;margin-top:4px;">{html_lib.escape(lbl)}</div>'
                         f"</div>",
                         unsafe_allow_html=True,
                     )
-        rows = [
-            _mol_stats_row("True Class", al_a, sub_a),
-            _mol_stats_row("Confused As", al_b, sub_b),
-        ]
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.dataframe(
+            pd.DataFrame([_mol_stats_row("True ligand", al_a, sub_a), _mol_stats_row("Predicted", al_b, sub_b)]),
+            hide_index=True,
+            width="stretch",
+        )
+
+        # All model predictions for this exact error sample
+        if misclassified_sid is not None and misclassified_sid in preds.sample_id_set:
+            with st.expander(f"All model predictions for `{misclassified_sid}` ({pred_objective})", expanded=True):
+                s_df = preds.get_sample_rows(misclassified_sid, objective=pred_objective)
+                if not s_df.empty:
+                    s_df["Certainty"] = (s_df["Certainty"] * 100.0).map(lambda x: f"{x:.1f}%")
+                    st.dataframe(
+                        s_df[["Model", "Dataset", "Predicted", "Correct", "Certainty", "True Rank"]],
+                        hide_index=True,
+                        width="stretch",
+                        column_config={
+                            "Model": st.column_config.TextColumn("Model", help="3D model architecture."),
+                            "Dataset": st.column_config.TextColumn("Dataset", help="Input point-cloud dataset (TU, TP, UP)."),
+                            "Predicted": st.column_config.TextColumn("Predicted", help="Top-1 predicted ligand class."),
+                            "Correct": st.column_config.CheckboxColumn("Correct", help="Whether top-1 prediction matches true class."),
+                            "Certainty": st.column_config.TextColumn("Certainty", help="Softmax probability for the #1 Predicted class."),
+                            "True Rank": st.column_config.NumberColumn("True Rank", help="1-based rank of the True Class (#1 = correct).", format="#%d"),
+                        },
+                    )
     except Exception as exc:
-        st.error(f"Could not compare `{class_a}` vs `{class_b}`: {exc}")
+        st.error(f"Could not compare `{class_a}` vs `{compare_code_b}`: {exc}")
 
 
 def render_class_explorer() -> None:
@@ -234,16 +348,16 @@ def render_class_explorer() -> None:
             index=0,
             help="Evaluated Classes are the 91 target classes in checkpoint_predictions/. All PDB Codes covers every 3-letter ligand code in the 66,557 blobs.",
         )
-        if browse_mode.startswith("Evaluated"):
-            class_options = preds.available_classes
-        else:
-            class_options = catalog.comp_ids
+        class_options = preds.available_classes if browse_mode.startswith("Evaluated") else catalog.comp_ids
 
         default_cls = next((c for c in ("ATP", "ADP", "NAI", "NAG") if c in class_options), class_options[0])
+        if st.session_state.get("ce_selected_class") not in class_options:
+            st.session_state["ce_selected_class"] = default_cls
+
         selected_class = st.selectbox(
             "Ligand class",
             class_options,
-            index=class_options.index(default_cls),
+            key="ce_selected_class",
             help="Choose a ligand class to inspect its canonical 2D/3D structure, real cryo-EM instance gallery, and model confusion profile.",
         )
 
@@ -261,7 +375,7 @@ def render_class_explorer() -> None:
         st.markdown("#### 2. Instance Gallery")
         _ensure_ce_cloud_state()
         gallery_cloud_key = st.selectbox(
-            "Point cloud (synced everywhere)",
+            "Point cloud (synced with gallery)",
             options=CE_CLOUD_KEYS,
             format_func=lambda k: (
                 CLOUD_SPEC_BY_KEY[k].label if k in CLOUD_SPEC_BY_KEY else "Chemical Structure Only"
@@ -269,7 +383,7 @@ def render_class_explorer() -> None:
             key="ce_cloud_sidebar",
             on_change=_sync_ce_cloud,
             args=("ce_cloud_sidebar",),
-            help="Which point-cloud dataset to show across all Class Explorer sections and confusion popouts.",
+            help="Which point-cloud dataset to show around each real cryo-EM instance in the gallery.",
         )
 
         sort_options = (
@@ -278,10 +392,10 @@ def render_class_explorer() -> None:
             else ["Random sample", "Alphabetical"]
         )
         gallery_sort = st.selectbox(
-            "Instance sampling",
+            "Default instance ordering",
             sort_options,
             index=0,
-            help="Pick whether to showcase the hardest misclassified blobs, cleanest high-accuracy blobs, or a random sample of this class.",
+            help="How the initial gallery instances are picked (you can also swap any ligand manually in the gallery section).",
         )
         n_instances = st.slider("Number of instances", 2, 5, 4, 1)
         kabsch_align = st.checkbox(
@@ -334,15 +448,14 @@ def render_class_explorer() -> None:
         "presentation_mode": True,
     }
 
-    # Gather class metadata & prediction summary
     is_rare = selected_class.lower() == "rare"
-    cls_summary = (
+    full_cls_summary = (
         preds.get_class_summary(selected_class, objective=pred_objective)
         if selected_class in preds.available_classes
         else None
     )
-    if cls_summary and cls_summary["sample_ids"]:
-        class_sids = cls_summary["sample_ids"]
+    if full_cls_summary and full_cls_summary["sample_ids"]:
+        class_sids = full_cls_summary["sample_ids"]
     else:
         class_sids = [
             sid
@@ -352,11 +465,10 @@ def render_class_explorer() -> None:
         ]
 
     # ------------------------------------------------------------------
-    # Section 1: Canonical 2D + 3D Chemical Identity of the Class
+    # Section 1: Canonical 2D + 3D Chemical Identity (no dataset buttons here)
     # ------------------------------------------------------------------
     if is_rare:
         st.markdown("### 🔬 Class `rare` — Catch-all Infrequent Ligands")
-        gallery_cloud_key = _dataset_switcher_bar("ce_cloud_sec1")
         rare_comp_counts = Counter(catalog.entries[sid]["comp_id"] for sid in class_sids if sid in catalog.entries)
         st.info(
             f"`rare` groups **{len(rare_comp_counts):,}** distinct infrequent PDB ligand codes "
@@ -383,7 +495,6 @@ def render_class_explorer() -> None:
             st.warning(f"Could not fetch CCD ideal 3D structure for `{selected_class}`: {exc}")
 
         st.markdown(f"### 🔬 Class `{selected_class}` — {title_name}")
-        gallery_cloud_key = _dataset_switcher_bar("ce_cloud_sec1")
         c_info, c_3d = st.columns([1.15, 1.85])
         with c_info:
             svg = get_2d_svg_cached(selected_class)
@@ -406,7 +517,7 @@ def render_class_explorer() -> None:
                     lines.append(_hover_stat_line("Molecular weight", f"{m.formula_weight:.2f} Da", "Mass of one molecule in Daltons (Da = g/mol)."))
                 lines.append(_hover_stat_line("Atoms & bonds", f"{heavy_n} heavy atoms, {len(ccd_aligned.structure.bonds)} bonds", "Count of non-hydrogen atoms and covalent bonds in the canonical CCD molecule."))
             all_ds_cnt = sum(1 for sid in catalog.sample_ids if catalog.entries[sid]["comp_id"].upper() == selected_class.upper())
-            test_cnt = len(cls_summary["sample_ids"]) if cls_summary else 0
+            test_cnt = len(full_cls_summary["sample_ids"]) if full_cls_summary else 0
             lines.append(_hover_stat_line("Dataset count", f"{all_ds_cnt:,} total blobs · {test_cnt:,} in evaluated test set", "Total occurrences of this ligand across all 66,557 blobs and in the 13,172-ligand held-out test set."))
             st.markdown("".join(lines), unsafe_allow_html=True)
             if ccd_aligned is not None:
@@ -427,113 +538,162 @@ def render_class_explorer() -> None:
                 components.html(canon_html, height=380)
 
     # ------------------------------------------------------------------
-    # Section 2: Synchronized Multi-Instance 3D Gallery of Real Cryo-EM Blobs
+    # Section 2: Synchronized Multi-Instance 3D Gallery (with inline dataset + ligand picker)
     # ------------------------------------------------------------------
     st.divider()
     st.markdown(f"#### 🧩 Real Cryo-EM Instances of `{selected_class}` (Synchronized 1:1 Ångström Scale)")
-    gallery_cloud_key = _dataset_switcher_bar("ce_cloud_sec2", label="Switch dataset for gallery & all sections")
+    gallery_cloud_key = _dataset_switcher_bar("ce_cloud_sec2", label="Switch point-cloud dataset for gallery (synced with sidebar)")
+
     if not class_sids:
         st.info(f"No `.npz` instances found for `{selected_class}`.")
     else:
         ordered_sids = list(class_sids)
-        if "Hardest" in gallery_sort and cls_summary:
-            ordered_sids.sort(key=lambda sid: (cls_summary["sample_accuracy"].get(sid, 1.0), sid))
-        elif "Easiest" in gallery_sort and cls_summary:
-            ordered_sids.sort(key=lambda sid: (-cls_summary["sample_accuracy"].get(sid, 0.0), sid))
+        if "Hardest" in gallery_sort and full_cls_summary:
+            ordered_sids.sort(key=lambda sid: (full_cls_summary["sample_accuracy"].get(sid, 1.0), sid))
+        elif "Easiest" in gallery_sort and full_cls_summary:
+            ordered_sids.sort(key=lambda sid: (-full_cls_summary["sample_accuracy"].get(sid, 0.0), sid))
         elif "Random" in gallery_sort:
             rng = random.Random(st.session_state.get("ce_rand_seed", 42))
             rng.shuffle(ordered_sids)
-        picked_sids = ordered_sids[: min(n_instances, len(ordered_sids))]
 
-        gal_mols: list[AlignedLigand | None] = []
-        gal_clouds: list[CloudData | None] = []
-        gal_titles: list[str | None] = []
-        gal_subs: list[str | None] = []
-        ref_al: AlignedLigand | None = None
-        max_shape = [40, 40, 40]
+        auto_picked = ordered_sids[: min(n_instances, len(ordered_sids))]
+        picker_key = f"ce_pick_{selected_class}_{gallery_sort}_{n_instances}_{st.session_state.get('ce_rand_seed', 42)}"
+        picked_sids = st.multiselect(
+            f"Displayed ligands (pick or swap up to 5 from {len(ordered_sids):,} instances)",
+            options=ordered_sids,
+            default=auto_picked,
+            max_selections=5,
+            key=picker_key,
+            format_func=lambda sid: (
+                f"{sid} ({full_cls_summary['sample_accuracy'][sid]*100:.0f}% ✓)"
+                if (full_cls_summary and not presentation_mode and sid in full_cls_summary["sample_accuracy"])
+                else sid
+            ),
+            help="Remove or add any real ligand instance of this class to compare them side-by-side in the synchronized 3D gallery.",
+        )
 
-        with st.spinner(f"Loading & aligning {len(picked_sids)} real instances of {selected_class}..."):
-            for sid in picked_sids:
-                e = catalog.entries.get(sid)
-                if not e:
-                    continue
-                ref_p = catalog.resolve_path(sid, "no_threshold") or catalog.resolve_path(sid, "thresholded")
-                if ref_p is None:
-                    continue
-                try:
-                    al = get_aligned_ligand(sid, e["pdb_id"], e["chain"], e["resseq"], e["comp_id"], str(ref_p))
-                except Exception:
-                    continue
+        if not picked_sids:
+            st.info("Select at least one ligand above to render the 3D gallery.")
+        else:
+            gal_mols: list[AlignedLigand | None] = []
+            gal_clouds: list[CloudData | None] = []
+            gal_titles: list[str | None] = []
+            gal_subs: list[str | None] = []
+            ref_al: AlignedLigand | None = None
+            max_shape = [40, 40, 40]
 
-                c_obj: CloudData | None = None
-                if gallery_cloud_key != "none":
-                    cp = catalog.resolve_path(sid, gallery_cloud_key)
-                    if cp is not None and cp.exists():
-                        spec = CLOUD_SPEC_BY_KEY[gallery_cloud_key]
-                        c_obj = get_cloud_cached(str(cp), gallery_cloud_key, 0.0, 25000 if spec.is_raw else 0)
-                        max_shape = [max(max_shape[i], c_obj.shape_xyz[i]) for i in range(3)]
+            with st.spinner(f"Loading & aligning {len(picked_sids)} real instances of {selected_class}..."):
+                for sid in picked_sids:
+                    e = catalog.entries.get(sid)
+                    if not e:
+                        continue
+                    ref_p = catalog.resolve_path(sid, "no_threshold") or catalog.resolve_path(sid, "thresholded")
+                    if ref_p is None:
+                        continue
+                    try:
+                        al = get_aligned_ligand(sid, e["pdb_id"], e["chain"], e["resseq"], e["comp_id"], str(ref_p))
+                    except Exception:
+                        continue
 
-                if ref_al is None:
-                    ref_al = al
-                elif kabsch_align and not is_rare:
-                    co = compute_rigid_co_orientation(al, ref_al, is_chain_swap=True)
-                    al = apply_rigid_transform_to_ligand(al, co)
-                    if c_obj is not None:
-                        c_obj = apply_rigid_transform_to_cloud(c_obj, co)
-                else:
-                    # Center all instances onto ref_al's heavy-atom centroid so synced camera frames every panel
-                    c_src = al.coords_xyz.mean(axis=0)
-                    c_dst = ref_al.coords_xyz.mean(axis=0)
-                    co = compute_rigid_co_orientation(al, ref_al, is_chain_swap=False)
-                    al = apply_rigid_transform_to_ligand(al, co)
-                    if c_obj is not None:
-                        c_obj = apply_rigid_transform_to_cloud(c_obj, co)
+                    c_obj: CloudData | None = None
+                    if gallery_cloud_key != "none":
+                        cp = catalog.resolve_path(sid, gallery_cloud_key)
+                        if cp is not None and cp.exists():
+                            spec = CLOUD_SPEC_BY_KEY[gallery_cloud_key]
+                            c_obj = get_cloud_cached(str(cp), gallery_cloud_key, 0.0, 25000 if spec.is_raw else 0)
+                            max_shape = [max(max_shape[i], c_obj.shape_xyz[i]) for i in range(3)]
 
-                acc_pct = (
-                    f" · {cls_summary['sample_accuracy'][sid]*100:.0f}% models ✓"
-                    if (cls_summary and not presentation_mode and sid in cls_summary["sample_accuracy"])
-                    else ""
+                    if ref_al is None:
+                        ref_al = al
+                    elif kabsch_align and not is_rare:
+                        co = compute_rigid_co_orientation(al, ref_al, is_chain_swap=True)
+                        al = apply_rigid_transform_to_ligand(al, co)
+                        if c_obj is not None:
+                            c_obj = apply_rigid_transform_to_cloud(c_obj, co)
+                    else:
+                        co = compute_rigid_co_orientation(al, ref_al, is_chain_swap=False)
+                        al = apply_rigid_transform_to_ligand(al, co)
+                        if c_obj is not None:
+                            c_obj = apply_rigid_transform_to_cloud(c_obj, co)
+
+                    acc_pct = (
+                        f" · {full_cls_summary['sample_accuracy'][sid]*100:.0f}% models ✓"
+                        if (full_cls_summary and not presentation_mode and sid in full_cls_summary["sample_accuracy"])
+                        else ""
+                    )
+                    gal_mols.append(al)
+                    gal_clouds.append(c_obj)
+                    gal_titles.append(sid)
+                    pts_txt = f"{c_obj.displayed_count:,} pts" if c_obj is not None else "molecule only"
+                    gal_subs.append(f"{e['comp_id']} · {pts_txt}{acc_pct}")
+
+            if gal_mols:
+                gal_opts = dict(viewer_options)
+                gal_opts["layout"] = "strip" if len(gal_mols) <= 3 else "grid"
+                gal_html = build_viewer_html(
+                    aligned=ref_al,
+                    clouds=gal_clouds,
+                    shape_xyz=tuple(max_shape),
+                    options=gal_opts,
+                    height=520 if len(gal_mols) >= 4 else 420,
+                    export_filename=f"class_{selected_class}_gallery_{len(gal_mols)}",
+                    panel_molecules=gal_mols,
+                    panel_titles=gal_titles,
+                    panel_subtitles=gal_subs,
                 )
-                gal_mols.append(al)
-                gal_clouds.append(c_obj)
-                gal_titles.append(sid)
-                pts_txt = f"{c_obj.displayed_count:,} pts" if c_obj is not None else "molecule only"
-                gal_subs.append(f"{e['comp_id']} · {pts_txt}{acc_pct}")
+                components.html(gal_html, height=530 if len(gal_mols) >= 4 else 430)
 
-        if gal_mols:
-            gal_opts = dict(viewer_options)
-            gal_opts["layout"] = "strip" if len(gal_mols) <= 3 else "grid"
-            gal_html = build_viewer_html(
-                aligned=ref_al,
-                clouds=gal_clouds,
-                shape_xyz=tuple(max_shape),
-                options=gal_opts,
-                height=520 if len(gal_mols) >= 4 else 420,
-                export_filename=f"class_{selected_class}_gallery_{len(gal_mols)}",
-                panel_molecules=gal_mols,
-                panel_titles=gal_titles,
-                panel_subtitles=gal_subs,
-            )
-            components.html(gal_html, height=530 if len(gal_mols) >= 4 else 430)
-
-            jump_cols = st.columns(len(gal_titles))
-            for col, sid in zip(jump_cols, gal_titles):
-                if sid and col.button(f"Open `{sid}` in 5-Cloud Viewer", key=f"jump_{sid}", width="stretch"):
-                    st.session_state["selected_sample_id"] = sid
-                    st.switch_page(str(Path(__file__).resolve().parent / "ligand_cloud_viewer.py"))
+                jump_cols = st.columns(len(gal_titles))
+                for col, sid in zip(jump_cols, gal_titles):
+                    if sid and col.button(f"Open `{sid}` in 5-Cloud Viewer", key=f"jump_{sid}", width="stretch"):
+                        st.session_state["selected_sample_id"] = sid
+                        st.switch_page(str(Path(__file__).resolve().parent / "ligand_cloud_viewer.py"))
 
     # ------------------------------------------------------------------
-    # Section 3: Model Performance & Confusion Profile (Hideable in Presentation Mode)
+    # Section 3: Class Performance & Per-Error-Class Explorer (Hideable in Presentation Mode)
     # ------------------------------------------------------------------
-    if not presentation_mode and cls_summary is not None:
+    if not presentation_mode and full_cls_summary is not None:
         st.divider()
-        st.markdown(f"#### 📊 Class `{selected_class}` Performance & Top Confusions (`{pred_objective}`)")
-        _dataset_switcher_bar("ce_cloud_sec3", label="Dataset used in comparison popout & gallery")
-        col_perf, col_conf = st.columns([1.35, 1.0])
+        st.markdown(f"#### 📊 Class `{selected_class}` Performance & Confusions (`{pred_objective}`)")
+
+        # Single-row dataset filter wired directly to BOTH tables (All button + TU / TP / UP checkboxes)
+        for d in ("TU", "TP", "UP"):
+            st.session_state.setdefault(f"ce_ds_{d}", True)
+        all_checked = all(st.session_state[f"ce_ds_{d}"] for d in ("TU", "TP", "UP"))
+
+        fc0, fc1, fc2, fc3, fc4 = st.columns([0.75, 0.65, 0.65, 0.65, 3.3])
+        fc0.button(
+            "All",
+            key="ce_ds_all_btn",
+            type="primary" if all_checked else "secondary",
+            width="stretch",
+            on_click=_select_all_perf_datasets,
+            help="Show combined statistics across all three evaluated datasets (TU, TP, and UP).",
+        )
+        fc1.checkbox("TU", key="ce_ds_TU", help="Include Thresholded Uniform (TU) model runs in both tables.")
+        fc2.checkbox("TP", key="ce_ds_TP", help="Include Thresholded Probabilistic (TP) model runs in both tables.")
+        fc3.checkbox("UP", key="ce_ds_UP", help="Include Unthresholded Probabilistic (UP) model runs in both tables.")
+
+        active_ds = [d for d in ("TU", "TP", "UP") if st.session_state[f"ce_ds_{d}"]]
+        fc4.caption(
+            f"Showing statistics for: **{', '.join(active_ds)}**"
+            if active_ds
+            else "Select at least one dataset (TU, TP, UP) or click **All**."
+        )
+
+        if not active_ds:
+            st.info("Check at least one dataset (`TU`, `TP`, `UP`) or click **All** to view performance and confusion statistics.")
+            return
+
+        filtered_summary = preds.get_class_summary(
+            selected_class, objective=pred_objective, datasets=active_ds
+        )
+
+        col_perf, col_conf = st.columns([1.25, 1.25])
 
         with col_perf:
-            st.caption("Accuracy and true-class rank across all models and point-cloud datasets on the held-out test set.")
-            perf_df = cls_summary["per_run_df"]
+            st.caption("Accuracy and true-class rank across the selected dataset runs on the held-out test set.")
+            perf_df = filtered_summary["per_run_df"]
             if not perf_df.empty:
                 st.dataframe(
                     perf_df,
@@ -550,41 +710,60 @@ def render_class_explorer() -> None:
                 )
 
         with col_conf:
-            st.caption(f"Most frequent wrong predictions across all `{pred_objective}` runs ({cls_summary['total_errors']:,} total errors).")
-            conf_df = cls_summary["top_confusions_df"]
+            conf_df = filtered_summary["top_confusions_df"]
+            st.caption(
+                f"All error classes across **{', '.join(active_ds)}** "
+                f"({filtered_summary['total_errors']:,} total errors across {len(conf_df)} classes):"
+            )
             if conf_df.empty:
-                st.success(f"Zero errors on `{selected_class}` under `{pred_objective}`!")
+                st.success(f"Zero errors on `{selected_class}` for {', '.join(active_ds)} ({pred_objective})!")
             else:
-                st.dataframe(
-                    conf_df,
-                    hide_index=True,
-                    width="stretch",
-                    column_config={
-                        "Confused As": st.column_config.TextColumn("Confused As", help="Wrong ligand class predicted instead of the true class."),
-                        "Error Count": st.column_config.NumberColumn("Error Count", help="Number of model×dataset predictions that made this specific confusion."),
-                        "Share of Errors (%)": st.column_config.NumberColumn("Share of Errors (%)", help="Percentage of all errors on this class attributed to this confusion.", format="%.1f%%"),
-                    },
-                )
-                if not is_rare:
-                    st.caption("Click a top confused class to compare both structures at exact 1:1 Å scale in 3D:")
-                    cmp_targets = [c for c in conf_df["Confused As"].tolist() if str(c).lower() != "rare"][:4]
-                    if cmp_targets:
-                        btn_cols = st.columns(len(cmp_targets))
-                        # Find a real misclassified instance of selected_class to offer as cloud overlay
-                        hard_sid = min(
-                            cls_summary["sample_ids"],
-                            key=lambda s: cls_summary["sample_accuracy"].get(s, 1.0),
-                            default=None,
+                # Header row for per-error-class list
+                eh = st.columns([1.0, 0.75, 0.8, 1.1, 1.15])
+                eh[0].markdown("**Confused As**")
+                eh[1].markdown("**Errors**")
+                eh[2].markdown("**Share**")
+                eh[3].markdown("**Compare**")
+                eh[4].markdown("**Inspect**")
+
+                errors_by_pred = filtered_summary["errors_by_predicted"]
+                triggered_compare: str | None = None
+                box_h = min(380, max(120, len(conf_df) * 46 + 16))
+                with st.container(height=box_h):
+                    for _, row in conf_df.iterrows():
+                        target_cls = str(row["Confused As"])
+                        err_cnt = int(row["Error Count"])
+                        err_pct = float(row["Share of Errors (%)"])
+                        rcols = st.columns([1.0, 0.75, 0.8, 1.1, 1.15])
+                        rcols[0].markdown(f"<div style='padding-top:6px;font-weight:700;'><code>{html_lib.escape(target_cls)}</code></div>", unsafe_allow_html=True)
+                        rcols[1].markdown(f"<div style='padding-top:6px;'>{err_cnt:,}</div>", unsafe_allow_html=True)
+                        rcols[2].markdown(f"<div style='padding-top:6px;'>{err_pct:.1f}%</div>", unsafe_allow_html=True)
+                        if rcols[3].button(
+                            "🔍 Compare",
+                            key=f"cmp_err_{selected_class}_{target_cls}_{'_'.join(active_ds)}",
+                            width="stretch",
+                            help=f"Compare `{selected_class}` vs `{target_cls}` in 3D across all {err_cnt} error examples with full rank & probability stats.",
+                        ):
+                            triggered_compare = target_cls
+                        rcols[4].button(
+                            "🔬 Show class",
+                            key=f"show_err_cls_{selected_class}_{target_cls}_{'_'.join(active_ds)}",
+                            width="stretch",
+                            on_click=_jump_to_class,
+                            args=(target_cls,),
+                            help=f"Switch Class Explorer directly to `{target_cls}`.",
                         )
-                        for bcol, target_cls in zip(btn_cols, cmp_targets):
-                            if bcol.button(f"Compare `{selected_class}` vs `{target_cls}`", key=f"cmp_{selected_class}_{target_cls}", width="stretch"):
-                                open_class_confusion_dialog(
-                                    class_a=selected_class,
-                                    class_b=target_cls,
-                                    viewer_options=viewer_options,
-                                    misclassified_sample_id=hard_sid,
-                                    catalog=catalog,
-                                )
+
+                if triggered_compare is not None:
+                    open_class_confusion_dialog(
+                        class_a=selected_class,
+                        class_b=triggered_compare,
+                        error_records=errors_by_pred.get(triggered_compare, []),
+                        viewer_options=viewer_options,
+                        catalog=catalog,
+                        preds=preds,
+                        pred_objective=pred_objective,
+                    )
 
 
 render_class_explorer()
