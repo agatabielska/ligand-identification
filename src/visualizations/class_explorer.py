@@ -40,6 +40,7 @@ from src.visualizations.ui_common import (
     get_ccd_structure_cached,
     get_cloud_cached,
     get_dataset_catalog,
+    get_pdb_structure_cached,
     get_predictions_catalog,
     hover_stat_line as _hover_stat_line,
     mol_stats_row as _mol_stats_row,
@@ -154,41 +155,77 @@ def open_class_confusion_dialog(
     misclassified_sid: str | None = None
 
     if error_records:
-        err_idx = st.selectbox(
-            f"Error example ({len(error_records):,} errors where `{class_a}` was predicted as `{class_b}`)",
-            options=list(range(len(error_records))),
-            format_func=lambda i: (
-                f"{error_records[i]['sample_id']} — {error_records[i]['model']} ({error_records[i]['dataset']}) · "
-                f"{error_records[i]['certainty']*100:.1f}% certainty for {class_b} · true rank #{error_records[i]['true_rank']}"
-            ),
-            key=f"dlg_err_pick_{class_a}_{class_b}",
-            help="Switch between all real test ligands of this class that were misclassified as the target error class.",
+        # Filter error examples by Model, Dataset, and optional ligand search
+        avail_models = sorted({r["model"] for r in error_records})
+        avail_datasets = [d for d in ("TU", "TP", "UP") if any(r["dataset"] == d for r in error_records)]
+        flt1, flt2, flt3 = st.columns([1.2, 1.0, 1.3])
+        f_model = flt1.selectbox(
+            "Filter by model",
+            ["All"] + avail_models,
+            index=0,
+            key=f"dlg_flt_model_{class_a}_{class_b}",
+            help="Narrow error examples to a specific neural network architecture.",
         )
-        selected_err = error_records[err_idx]
-        misclassified_sid = selected_err["sample_id"]
+        f_ds = flt2.selectbox(
+            "Filter by dataset",
+            ["All"] + avail_datasets,
+            index=0,
+            key=f"dlg_flt_ds_{class_a}_{class_b}",
+            help="Narrow error examples to a specific point-cloud dataset (TU, TP, or UP).",
+        )
+        f_query = flt3.text_input(
+            "Search error ligand",
+            placeholder="e.g. 5FWK, 7X3U",
+            key=f"dlg_flt_q_{class_a}_{class_b}",
+            help="Filter error examples by filename or PDB ID substring.",
+        ).strip().lower()
 
-        # Full statistics bar for the chosen error example
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric(
-            "Model · Dataset",
-            f"{selected_err['model']} · {selected_err['dataset']}",
-            help="The specific model architecture and point-cloud dataset on which this misclassification occurred.",
-        )
-        m2.metric(
-            f"Certainty ({class_b})",
-            f"{selected_err['certainty']*100:.1f}%",
-            help=f"Model's softmax probability assigned to its #1 predicted class (`{class_b}`).",
-        )
-        m3.metric(
-            f"True Rank ({class_a})",
-            f"#{selected_err['true_rank']}",
-            help=f"1-based position of the true class (`{class_a}`) in this model's sorted class probabilities (#1 = correct; lower is better).",
-        )
-        m4.metric(
-            "Total Pair Errors",
-            f"{len(error_records):,}",
-            help=f"Total misclassifications of `{class_a}` as `{class_b}` across the currently selected datasets.",
-        )
+        filtered_errors = [
+            r
+            for r in error_records
+            if (f_model == "All" or r["model"] == f_model)
+            and (f_ds == "All" or r["dataset"] == f_ds)
+            and (not f_query or f_query in r["sample_id"].lower())
+        ]
+
+        if not filtered_errors:
+            st.warning("No error examples match the current Model / Dataset / Search filters.")
+        else:
+            err_idx = st.selectbox(
+                f"Error example ({len(filtered_errors):,} of {len(error_records):,} errors where `{class_a}` → `{class_b}`)",
+                options=list(range(len(filtered_errors))),
+                format_func=lambda i: (
+                    f"{filtered_errors[i]['sample_id']} — {filtered_errors[i]['model']} ({filtered_errors[i]['dataset']}) · "
+                    f"{filtered_errors[i]['certainty']*100:.1f}% certainty for {class_b} · true rank #{filtered_errors[i]['true_rank']}"
+                ),
+                key=f"dlg_err_pick_{class_a}_{class_b}_{f_model}_{f_ds}_{f_query}",
+                help="Switch between all matching test ligands of this class that were misclassified as the target error class.",
+            )
+            selected_err = filtered_errors[err_idx]
+            misclassified_sid = selected_err["sample_id"]
+
+            # Full statistics bar for the chosen error example
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric(
+                "Model · Dataset",
+                f"{selected_err['model']} · {selected_err['dataset']}",
+                help="The specific model architecture and point-cloud dataset on which this misclassification occurred.",
+            )
+            m2.metric(
+                f"Certainty ({class_b})",
+                f"{selected_err['certainty']*100:.1f}%",
+                help=f"Model's softmax probability assigned to its #1 predicted class (`{class_b}`).",
+            )
+            m3.metric(
+                f"True Rank ({class_a})",
+                f"#{selected_err['true_rank']}",
+                help=f"1-based position of the true class (`{class_a}`) in this model's sorted class probabilities (#1 = correct; lower is better).",
+            )
+            m4.metric(
+                "Matching Errors",
+                f"{len(filtered_errors):,} / {len(error_records):,}",
+                help=f"Number of misclassifications of `{class_a}` as `{class_b}` matching the current Model/Dataset/Search filter.",
+            )
 
     # Point-cloud dataset selector inside popout (defaults to the error's dataset!)
     default_dlg_cloud = (
@@ -213,20 +250,57 @@ def open_class_confusion_dialog(
         )
     cloud_key = st.session_state[dlg_cloud_state_key]
 
-    # Handle 'rare' predicted class gracefully (still show real error cloud + let user pick comparison structure)
+    # Choose predicted-class 3D conformer: CCD ideal OR any real experimental example of class_b!
     compare_code_b = class_b
+    pred_exemplar_sid: str | None = None
     if is_rare_b:
         st.info(
             "`rare` is a catch-all bucket of ~1,000 infrequent PDB ligands with no single canonical chemical structure. "
-            "You can inspect the misclassified point cloud below and optionally pick a ligand code to compare against it."
+            "Pick any ligand code or real `rare` example below to compare in the right panel."
         )
+        rare_sids = [sid for sid in preds.sample_ids if preds.true_classes.get(sid) == "rare"][:200]
+        r_c1, r_c2 = st.columns(2)
         fallback = next((c for c in ("NAG", "ATP", "LMT", "CLR") if c in catalog.comp_ids and c != class_a), catalog.comp_ids[0])
-        compare_code_b = st.selectbox(
-            "Comparison structure for right panel",
+        compare_code_b = r_c1.selectbox(
+            "Comparison ligand code (CCD ideal)",
             catalog.comp_ids,
             index=catalog.comp_ids.index(fallback),
             key=f"dlg_rare_cmp_{class_a}",
         )
+        if rare_sids:
+            rare_pick = r_c2.selectbox(
+                "Or pick a real `rare` example from test set",
+                ["(Use ligand code on left)"] + rare_sids,
+                index=0,
+                key=f"dlg_rare_ex_{class_a}",
+            )
+            if rare_pick != "(Use ligand code on left)":
+                pred_exemplar_sid = rare_pick
+                compare_code_b = catalog.entries[rare_pick]["comp_id"]
+    else:
+        # Collect real dataset exemplars of class_b (prefer test set instances first, cap dropdown at 200)
+        test_b = [sid for sid in preds.sample_ids if preds.true_classes.get(sid) == class_b]
+        extra_b = [
+            sid
+            for sid in catalog.sample_ids
+            if catalog.entries[sid]["comp_id"].upper() == class_b.upper() and sid not in set(test_b)
+        ]
+        b_exemplars = (test_b + extra_b)[:200]
+        ex_options = ["__CCD_IDEAL__"] + b_exemplars
+        ex_choice = st.selectbox(
+            f"Predicted class (`{class_b}`) structure example ({len(b_exemplars):,} real instances available)",
+            options=ex_options,
+            index=0,
+            format_func=lambda v: (
+                f"RCSB CCD ideal 3D conformer ({class_b})"
+                if v == "__CCD_IDEAL__"
+                else f"{v} (real experimental PDB conformer)"
+            ),
+            key=f"dlg_pred_ex_{class_a}_{class_b}",
+            help=f"Compare the misclassified cloud against either the canonical CCD ideal `{class_b}` geometry or any real experimental `{class_b}` conformer from the dataset.",
+        )
+        if ex_choice != "__CCD_IDEAL__":
+            pred_exemplar_sid = ex_choice
 
     use_cloud = cloud_key != "none" and misclassified_sid is not None
     chosen_cloud: CloudData | None = None
@@ -239,31 +313,38 @@ def open_class_confusion_dialog(
             shape_xyz = chosen_cloud.shape_xyz
 
     try:
+        # Load right-panel structure (either selected real exemplar or CCD ideal)
+        if pred_exemplar_sid is not None and pred_exemplar_sid in catalog.entries:
+            eb = catalog.entries[pred_exemplar_sid]
+            s_b = get_pdb_structure_cached(pred_exemplar_sid, eb["pdb_id"], eb["chain"], eb["resseq"], eb["comp_id"])
+            pred_tag = f"Real exemplar {pred_exemplar_sid}"
+        else:
+            s_b = get_ccd_structure_cached(compare_code_b)
+            pred_tag = "CCD ideal"
+
         if misclassified_sid is not None and misclassified_sid in catalog.entries:
             e = catalog.entries[misclassified_sid]
             ref_p = catalog.resolve_path(misclassified_sid, "no_threshold") or catalog.resolve_path(misclassified_sid, "thresholded")
             al_a = get_aligned_ligand(misclassified_sid, e["pdb_id"], e["chain"], e["resseq"], e["comp_id"], str(ref_p))
             heavy_a = np.array([c for a, c in zip(al_a.structure.atoms, al_a.coords_xyz) if a.element.upper() != "H"], dtype=np.float64)
             ref_ctr = heavy_a.mean(axis=0) if len(heavy_a) else (chosen_cloud.coords_xyz.mean(axis=0) if chosen_cloud is not None else np.zeros(3))
-            s_b = get_ccd_structure_cached(compare_code_b)
             if chosen_cloud is not None:
                 al_b = orient_structure_to_cloud(s_b, chosen_cloud.coords_xyz, chosen_cloud.values, target_center_xyz=ref_ctr, auto_rotate=True)
                 clouds_list: list[CloudData | None] = [chosen_cloud, chosen_cloud]
                 sub_a = f"{misclassified_sid} · {chosen_cloud.label} ({chosen_cloud.displayed_count:,} pts)"
-                sub_b = f"CCD ideal · {al_b.heavy_in_density_frac*100:.0f}% atoms ≤1.2 Å of cloud"
+                sub_b = f"{pred_tag} · {al_b.heavy_in_density_frac*100:.0f}% atoms ≤1.2 Å of cloud"
             else:
                 al_b = orient_structure_to_cloud(s_b, heavy_a.astype(np.float32), None, target_center_xyz=ref_ctr, auto_rotate=True)
                 clouds_list = [None, None]
                 sub_a = f"{misclassified_sid} · real experimental PDB conformer"
-                sub_b = f"CCD ideal · {al_b.structure.metadata.formula or compare_code_b}"
+                sub_b = f"{pred_tag} · {al_b.structure.metadata.formula or compare_code_b}"
         else:
             s_a = get_ccd_structure_cached(class_a)
-            s_b = get_ccd_structure_cached(compare_code_b)
             al_a = orient_structure_to_cloud(s_a, np.empty((0, 3), np.float32), None, target_center_xyz=np.zeros(3), auto_rotate=False)
             al_b = orient_structure_to_cloud(s_b, np.empty((0, 3), np.float32), None, target_center_xyz=np.zeros(3), auto_rotate=False)
             clouds_list = [None, None]
             sub_a = f"CCD ideal · {al_a.structure.metadata.formula or class_a}"
-            sub_b = f"CCD ideal · {al_b.structure.metadata.formula or compare_code_b}"
+            sub_b = f"{pred_tag} · {al_b.structure.metadata.formula or compare_code_b}"
 
         dlg_opts = dict(viewer_options)
         dlg_opts["layout"] = "strip"

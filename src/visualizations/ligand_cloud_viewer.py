@@ -172,13 +172,33 @@ def open_prediction_comparison_dialog(
     auto_rot = "no auto-rotation" not in source_mode
     use_exemplar = "exemplar" in source_mode
 
+    # If user picked 'Real dataset exemplar', let them choose which real example of the predicted class to compare
+    chosen_primary_exemplar: str | None = None
+    if use_exemplar and compare_codes:
+        primary_c = compare_codes[0]
+        c_exemplars = [
+            sid for sid in catalog.sample_ids if catalog.entries[sid]["comp_id"].upper() == primary_c.upper()
+        ][:200]
+        if c_exemplars:
+            chosen_primary_exemplar = st.selectbox(
+                f"Real `{primary_c}` example ({len(c_exemplars):,} shown)",
+                c_exemplars,
+                index=0,
+                key=f"dlg_lcv_ex_{sample_id}_{primary_c}",
+                help=f"Choose which real experimental `{primary_c}` conformer from the dataset to compare inside this cloud.",
+            )
+
     for idx_c, code in enumerate(compare_codes):
         role_lbl = "Predicted" if (idx_c == 0 and not is_rare_pred) else "Compare"
         try:
             struct_obj = None
             src_tag = "CCD ideal"
             if use_exemplar:
-                ex_id = next((sid for sid in catalog.sample_ids if catalog.entries[sid]["comp_id"].upper() == code.upper()), None)
+                ex_id = (
+                    chosen_primary_exemplar
+                    if (idx_c == 0 and chosen_primary_exemplar)
+                    else next((sid for sid in catalog.sample_ids if catalog.entries[sid]["comp_id"].upper() == code.upper()), None)
+                )
                 if ex_id:
                     ex_e = catalog.entries[ex_id]
                     struct_obj = get_pdb_structure_cached(ex_id, ex_e["pdb_id"], ex_e["chain"], ex_e["resseq"], ex_e["comp_id"])
