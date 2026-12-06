@@ -16,6 +16,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
@@ -29,9 +30,11 @@ from src.visualizations.chemistry import (
     RigidCoOrientation,
     align_ligand_to_density,
     apply_rigid_transform_to_cloud,
+    fetch_ccd_ideal_structure,
     fetch_ligand_2d_svg,
     fetch_ligand_structure,
     get_element_info,
+    orient_structure_to_cloud,
     resolve_mismatched_cloud_alignment,
 )
 from src.visualizations.data_index import (
@@ -123,6 +126,220 @@ def get_cloud_cached(
 @st.cache_data(max_entries=256, show_spinner=False)
 def get_2d_svg_cached(comp_id: str) -> str | None:
     return fetch_ligand_2d_svg(comp_id)
+
+
+@st.cache_data(max_entries=128, show_spinner=False)
+def get_ccd_structure_cached(comp_id: str):
+    return fetch_ccd_ideal_structure(comp_id)
+
+
+@st.cache_data(max_entries=128, show_spinner=False)
+def get_pdb_structure_cached(sample_id: str, pdb_id: str, chain: str, resseq: str, comp_id: str):
+    return fetch_ligand_structure(sample_id, pdb_id, chain, resseq, comp_id)
+
+
+DATASET_CODE_TO_CLOUD_KEY = {
+    "TU": "thresholded_uniform",
+    "TP": "thresholded_probabilistic",
+    "UP": "unthresholded_probabilistic",
+}
+
+
+def _mol_stats_row(role: str, aligned: AlignedLigand, cloud_fit_label: str) -> dict[str, Any]:
+    s = aligned.structure
+    m = s.metadata
+    heavy = [c for a, c in zip(s.atoms, aligned.coords_xyz) if a.element.upper() != "H"]
+    span = float(max(np.ptp(np.array(heavy), axis=0))) if len(heavy) > 1 else 0.0
+    return {
+        "Role": role,
+        "Code": s.comp_id,
+        "Name": m.name,
+        "Formula": m.formula or "—",
+        "Weight (Da)": f"{m.formula_weight:.1f}" if m.formula_weight else "—",
+        "Heavy Atoms": len(heavy),
+        "Max Span (Å)": f"{span:.1f} Å",
+        "Cloud Fit": cloud_fit_label,
+    }
+
+
+@st.dialog("True Ligand vs. Predicted Class — Synchronized 3D Comparison", width="large")
+def open_prediction_comparison_dialog(
+    sample_id: str,
+    true_aligned: AlignedLigand,
+    model_name: str,
+    dataset_code: str,
+    true_class: str,
+    predicted_class: str,
+    certainty: float,
+    true_rank: int,
+    loaded_clouds: dict[str, CloudData],
+    shape_xyz: tuple[int, int, int],
+    base_viewer_options: dict[str, Any],
+    catalog: DatasetCatalog,
+    extra_predicted_classes: list[str] | None = None,
+) -> None:
+    """Popout modal comparing the true ligand and predicted class(es) at exact 1:1 Å scale inside the same point cloud."""
+    status_str = "✓ Correct" if predicted_class == true_class else "✗ Misclassified"
+    st.markdown(
+        f"**{model_name}** on **{dataset_code}** — {status_str} · "
+        f"Predicted **`{predicted_class}`** (`{certainty*100:.1f}%` certainty for `{predicted_class}`) · "
+        f"True class **`{true_class}`** ranked **#{true_rank}**"
+    )
+    st.caption(
+        "All panels share the **exact same point cloud**, **1:1 physical Ångström scale**, and **synchronized camera** "
+        "(rotate/zoom/pan any panel). Hover any atom for its element name and atomic weight."
+    )
+
+    # Controls row inside popout
+    c1, c2, c3 = st.columns([1.2, 1.4, 1.4])
+    default_cloud_key = DATASET_CODE_TO_CLOUD_KEY.get(dataset_code, "thresholded_uniform")
+    avail_cloud_keys = [spec.key for spec in CLOUD_SPECS if spec.key in loaded_clouds]
+    cloud_labels = {spec.key: spec.label for spec in CLOUD_SPECS}
+    def_idx = avail_cloud_keys.index(default_cloud_key) if default_cloud_key in avail_cloud_keys else 0
+    chosen_cloud_key = c1.selectbox(
+        "Point cloud shown in all panels",
+        avail_cloud_keys,
+        index=def_idx,
+        format_func=lambda k: cloud_labels[k],
+        key="dlg_cloud_key",
+        help="Defaults to the exact dataset cloud the model evaluated; switch to inspect NoThreshold/Thresholded/TU/TP/UP too.",
+    )
+    chosen_cloud = loaded_clouds[chosen_cloud_key]
+
+    source_mode = c2.radio(
+        "Predicted class 3D geometry",
+        ["RCSB CCD ideal (auto-oriented)", "Real dataset exemplar (auto-oriented)", "CCD ideal (no auto-rotation)"],
+        index=0,
+        key="dlg_geom_mode",
+        help="Choose how the predicted class's 3D structure is sourced and oriented inside the point cloud (always at exact 1:1 Ångström scale).",
+    )
+
+    # Determine comparison target codes (handle 'rare' gracefully)
+    all_comp_codes = catalog.comp_ids
+    is_rare_pred = predicted_class.lower() == "rare"
+    if is_rare_pred:
+        st.info(
+            "`rare` is a catch-all bucket of ~1,000 infrequent PDB ligands with no single canonical chemical structure. "
+            "Pick any ligand code below to compare against this point cloud."
+        )
+        fallback_code = next((c for c in ("NAG", "ATP", "LMT", "CLR") if c in all_comp_codes and c != true_aligned.structure.comp_id), all_comp_codes[0])
+        primary_code = c3.selectbox(
+            "Compare against ligand code",
+            all_comp_codes,
+            index=all_comp_codes.index(fallback_code),
+            key="dlg_rare_pick",
+        )
+        compare_codes = [primary_code]
+    else:
+        default_extras = [c for c in (extra_predicted_classes or []) if c != predicted_class and c != true_aligned.structure.comp_id and c.lower() != "rare"]
+        extra_picks = c3.multiselect(
+            "Add extra classes to compare (up to 3)",
+            [c for c in all_comp_codes if c != predicted_class and c != true_aligned.structure.comp_id],
+            default=default_extras[:2],
+            max_selections=3,
+            key="dlg_extra_codes",
+            help="Optionally view up to 5 structures side-by-side inside the exact same point cloud with synced zoom & rotation.",
+        )
+        compare_codes = [predicted_class] + extra_picks
+
+    # Reference center = heavy-atom centroid of true aligned ligand
+    true_heavy = np.array(
+        [c for a, c in zip(true_aligned.structure.atoms, true_aligned.coords_xyz) if a.element.upper() != "H"],
+        dtype=np.float64,
+    )
+    ref_center = true_heavy.mean(axis=0) if len(true_heavy) else chosen_cloud.coords_xyz.mean(axis=0)
+
+    # Build aligned panel structures
+    panel_mols: list[AlignedLigand | None] = [true_aligned]
+    panel_clouds: list[CloudData | None] = [chosen_cloud]
+    panel_titles: list[str | None] = [f"True: {true_aligned.structure.comp_id} ({sample_id})"]
+    w_true = f"{true_aligned.structure.metadata.formula_weight:.0f} Da · " if true_aligned.structure.metadata.formula_weight else ""
+    panel_subtitles: list[str | None] = [f"{w_true}{chosen_cloud.label} ({chosen_cloud.displayed_count:,} pts)"]
+    stats_rows = [_mol_stats_row("True ligand", true_aligned, f"{true_aligned.heavy_in_density_frac*100:.0f}% in raw density")]
+    svg_items: list[tuple[str, str]] = [(f"True: {true_aligned.structure.comp_id}", true_aligned.structure.comp_id)]
+
+    auto_rot = "no auto-rotation" not in source_mode
+    use_exemplar = "exemplar" in source_mode
+
+    for idx_c, code in enumerate(compare_codes):
+        role_lbl = "Predicted" if (idx_c == 0 and not is_rare_pred) else "Compare"
+        try:
+            struct_obj = None
+            src_tag = "CCD ideal"
+            if use_exemplar:
+                ex_id = next((sid for sid in catalog.sample_ids if catalog.entries[sid]["comp_id"].upper() == code.upper()), None)
+                if ex_id:
+                    ex_e = catalog.entries[ex_id]
+                    struct_obj = get_pdb_structure_cached(ex_id, ex_e["pdb_id"], ex_e["chain"], ex_e["resseq"], ex_e["comp_id"])
+                    src_tag = f"Exemplar {ex_id}"
+            if struct_obj is None:
+                struct_obj = get_ccd_structure_cached(code)
+            al_pred = orient_structure_to_cloud(
+                struct_obj,
+                chosen_cloud.coords_xyz,
+                chosen_cloud.values,
+                target_center_xyz=ref_center,
+                auto_rotate=auto_rot,
+            )
+            panel_mols.append(al_pred)
+            panel_clouds.append(chosen_cloud)
+            panel_titles.append(f"{role_lbl}: {code} ({src_tag})")
+            w_p = f"{al_pred.structure.metadata.formula_weight:.0f} Da · " if al_pred.structure.metadata.formula_weight else ""
+            panel_subtitles.append(f"{w_p}{al_pred.heavy_in_density_frac*100:.0f}% atoms ≤1.2 Å of cloud")
+            stats_rows.append(_mol_stats_row(role_lbl, al_pred, f"{al_pred.heavy_in_density_frac*100:.0f}% ≤1.2 Å"))
+            svg_items.append((f"{role_lbl}: {code}", code))
+        except Exception as exc:
+            st.warning(f"Could not load 3D structure for `{code}`: {exc}")
+
+    dlg_opts = dict(base_viewer_options)
+    dlg_opts["layout"] = "strip" if len(panel_mols) <= 3 else "grid"
+    dlg_opts["presentation_mode"] = True  # Keep popout tile headers clean
+
+    dlg_html = build_viewer_html(
+        aligned=true_aligned,
+        clouds=panel_clouds,
+        shape_xyz=shape_xyz,
+        options=dlg_opts,
+        height=470,
+        export_filename=f"{sample_id}_vs_{'_'.join(compare_codes)}_{chosen_cloud_key}",
+        panel_molecules=panel_mols,
+        panel_titles=panel_titles,
+        panel_subtitles=panel_subtitles,
+    )
+    components.html(dlg_html, height=480)
+
+    # Side-by-side 2D chemical diagrams & molecular size comparison table
+    svg_cols = st.columns(len(svg_items))
+    for col, (lbl, code) in zip(svg_cols, svg_items):
+        svg = get_2d_svg_cached(code)
+        with col:
+            if svg:
+                b64 = base64.b64encode(svg.encode("utf-8")).decode("ascii")
+                st.markdown(
+                    f'<div style="background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:8px;text-align:center;">'
+                    f'<img src="data:image/svg+xml;base64,{b64}" style="max-width:100%;max-height:140px;" />'
+                    f'<div style="font-size:11.5px;color:#334155;font-weight:600;margin-top:4px;">{html_lib.escape(lbl)}</div>'
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.caption(f"2D diagram unavailable for `{code}`.")
+
+    st.dataframe(
+        pd.DataFrame(stats_rows),
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "Role": st.column_config.TextColumn("Role", help="Whether this row is the ground-truth ligand or a predicted/comparison class."),
+            "Code": st.column_config.TextColumn("Code", help="3-letter RCSB PDB Chemical Component Dictionary code."),
+            "Name": st.column_config.TextColumn("Name", help="Official chemical name of the compound."),
+            "Formula": st.column_config.TextColumn("Formula", help="Element composition of the molecule."),
+            "Weight (Da)": st.column_config.TextColumn("Weight (Da)", help="Molecular weight in Daltons (g/mol). Large differences highlight size mismatches."),
+            "Heavy Atoms": st.column_config.NumberColumn("Heavy Atoms", help="Number of non-hydrogen atoms in the chemical structure."),
+            "Max Span (Å)": st.column_config.TextColumn("Max Span (Å)", help="Longest bounding-box dimension of the heavy atoms in Ångströms (1 Å = 0.1 nm)."),
+            "Cloud Fit": st.column_config.TextColumn("Cloud Fit", help="Fraction of heavy atoms within 1.2 Å of the displayed point cloud (higher = better geometric fit)."),
+        },
+    )
 
 
 CARBON_HEX = {
@@ -871,38 +1088,116 @@ def render_page() -> None:
     # ------------------------------------------------------------------
     if not presentation_mode and selected_id in preds.sample_id_set:
         st.divider()
-        st.markdown(f"#### 📊 Model Performance Comparison (`{pred_objective}`) — True class: `{preds.true_classes.get(selected_id, '')}`")
+        true_cls_val = preds.true_classes.get(selected_id, "")
+        st.markdown(
+            f"#### 📊 Model Performance Comparison (`{pred_objective}`) — True class: `{true_cls_val}`"
+        )
         st.caption(
-            "Comparing how each model architecture performed across the **TU** (Thresholded Uniform), "
-            "**TP** (Thresholded Probabilistic), and **UP** (Unthresholded Probabilistic) point-cloud datasets. "
+            "**Click any prediction cell below** to open a synchronized 3D popout comparing the true ligand against the "
+            "predicted class at exact 1:1 Ångström scale inside that dataset's point cloud. "
+            "Percentages show **model certainty for the #1 predicted class**; `#Rank` shows where the **true class** ranked. "
             "Toggle **Presentation Mode** in the sidebar to hide this section."
         )
-        mat = preds.get_sample_matrix(selected_id, objective=pred_objective)
-        if not mat.empty:
-            mat_display = mat.reset_index()
-            ds_cols = [c for c in mat_display.columns if c != "Model"]
-            st.dataframe(
-                mat_display.style.map(_style_pred_cell, subset=ds_cols),
-                hide_index=True,
-                width="stretch",
-                column_config={
-                    "Model": st.column_config.TextColumn(
-                        "Model",
-                        help="3D neural network architecture evaluated on the held-out test set (MinkLoc, radialCNN, or spectral networks with 2k–25k points).",
-                    ),
-                    "TU": st.column_config.TextColumn(
-                        "TU",
-                        help="Thresholded Uniform (2,000 pts): thresholded blob sampled on a uniform 3D grid. Cell format: ✓/✗ Predicted (Model confidence %, #Rank of true class).",
-                    ),
-                    "TP": st.column_config.TextColumn(
-                        "TP",
-                        help="Thresholded Probabilistic (2,000 pts): thresholded blob sampled with probability proportional to density. Cell format: ✓/✗ Predicted (Model confidence %, #Rank of true class).",
-                    ),
-                    "UP": st.column_config.TextColumn(
-                        "UP",
-                        help="Unthresholded Probabilistic (2,000 pts): full unthresholded blob sampled with probability proportional to density. Cell format: ✓/✗ Predicted (Model confidence %, #Rank of true class).",
-                    ),
-                },
+
+        # Interactive clickable Model x Dataset (TU / TP / UP) grid
+        obj_runs = preds.runs_for(objective=pred_objective)
+        models_present = sorted(
+            {r.model for r in obj_runs if selected_id in preds.records[r.run_id]},
+            key=lambda m: ({"MinkLoc": 0, "radialCNN": 1, "spectral-2k": 2, "spectral-4k": 3, "spectral-10k": 4, "spectral-25k": 5}.get(m, 99), m),
+        )
+        ds_cols_order = ["TU", "TP", "UP"]
+        run_lookup = {(r.model, r.dataset): r for r in obj_runs}
+
+        # Collect distinct wrong predictions for optional multi-class compare shortcut
+        distinct_wrong: list[str] = []
+        for r in obj_runs:
+            rec = preds.records[r.run_id].get(selected_id)
+            if rec and not rec[3] and rec[0] not in distinct_wrong and rec[0].lower() != "rare":
+                distinct_wrong.append(rec[0])
+
+        # Header row with hover explanations
+        hdr = st.columns([1.2, 1.0, 1.0, 1.0])
+        hdr[0].markdown(
+            _hover_span(
+                "<b>Model</b>",
+                "3D neural network architecture evaluated on the held-out test set (MinkLoc, radialCNN, or spectral networks with 2k–25k points).",
+            ),
+            unsafe_allow_html=True,
+        )
+        ds_tips = {
+            "TU": "Thresholded Uniform (2,000 pts): thresholded blob sampled on a uniform 3D grid. Format: ✓/✗ Predicted · Certainty% (for predicted class) · #TrueRank.",
+            "TP": "Thresholded Probabilistic (2,000 pts): thresholded blob sampled proportionally to density. Format: ✓/✗ Predicted · Certainty% (for predicted class) · #TrueRank.",
+            "UP": "Unthresholded Probabilistic (2,000 pts): full unthresholded blob sampled proportionally to density. Format: ✓/✗ Predicted · Certainty% (for predicted class) · #TrueRank.",
+        }
+        for col_i, ds in enumerate(ds_cols_order, start=1):
+            hdr[col_i].markdown(_hover_span(f"<b>{ds}</b>", ds_tips[ds]), unsafe_allow_html=True)
+
+        clicked_cell: tuple[str, str, str, float, int] | None = None
+        for m_name in models_present:
+            row_cols = st.columns([1.2, 1.0, 1.0, 1.0])
+            row_cols[0].markdown(f"<div style='padding-top:6px;font-weight:600;'>{html_lib.escape(m_name)}</div>", unsafe_allow_html=True)
+            for col_i, ds in enumerate(ds_cols_order, start=1):
+                r_meta = run_lookup.get((m_name, ds))
+                rec = preds.records[r_meta.run_id].get(selected_id) if r_meta else None
+                if rec is None:
+                    row_cols[col_i].markdown("<div style='padding-top:6px;color:#94a3b8;text-align:center;'>—</div>", unsafe_allow_html=True)
+                else:
+                    pred_cls, cert, rank, ok = rec
+                    icon = "✅" if ok else "❌"
+                    btn_lbl = f"{icon} {pred_cls} · {cert*100:.0f}% (#{rank})"
+                    btn_help = (
+                        f"{m_name} on {ds}: predicted {pred_cls} with {cert*100:.1f}% certainty "
+                        f"(probability of {pred_cls}, the #1 predicted class). "
+                        f"True class {true_cls_val} ranked #{rank}. "
+                        f"Click to compare {true_cls_val} vs {pred_cls} inside this {ds} point cloud!"
+                    )
+                    if row_cols[col_i].button(
+                        btn_lbl,
+                        key=f"pred_btn_{selected_id}_{pred_objective}_{m_name}_{ds}",
+                        help=btn_help,
+                        width="stretch",
+                        disabled=(aligned is None),
+                    ):
+                        clicked_cell = (m_name, ds, pred_cls, cert, rank)
+
+        if distinct_wrong and aligned is not None:
+            if st.button(
+                f"🔍 Compare true `{comp_id}` against all distinct wrong predictions ({', '.join(distinct_wrong[:3])})",
+                key=f"compare_all_wrong_{selected_id}",
+                help="Opens a synchronized multi-panel popout comparing the true ligand side-by-side with all distinct misclassified structures in the same point cloud.",
+            ):
+                first_w = distinct_wrong[0]
+                open_prediction_comparison_dialog(
+                    sample_id=selected_id,
+                    true_aligned=aligned,
+                    model_name="Multiple models",
+                    dataset_code="UP",
+                    true_class=true_cls_val,
+                    predicted_class=first_w,
+                    certainty=0.0,
+                    true_rank=2,
+                    loaded_clouds=loaded_clouds,
+                    shape_xyz=shape_xyz,
+                    base_viewer_options=viewer_options,
+                    catalog=catalog,
+                    extra_predicted_classes=distinct_wrong[1:4],
+                )
+
+        if clicked_cell is not None and aligned is not None:
+            m_name, ds, pred_cls, cert, rank = clicked_cell
+            open_prediction_comparison_dialog(
+                sample_id=selected_id,
+                true_aligned=aligned,
+                model_name=m_name,
+                dataset_code=ds,
+                true_class=true_cls_val,
+                predicted_class=pred_cls,
+                certainty=cert,
+                true_rank=rank,
+                loaded_clouds=loaded_clouds,
+                shape_xyz=shape_xyz,
+                base_viewer_options=viewer_options,
+                catalog=catalog,
             )
 
         with st.expander("Full prediction details (all objectives & models)"):
@@ -928,7 +1223,7 @@ def render_page() -> None:
                         ),
                         "True Class": st.column_config.TextColumn(
                             "True Class",
-                            help="Ground-truth ligand class label from the test set (after ligand_mapping.csv cluster grouping).",
+                            help="Ground-truth ligand class label from the test set.",
                         ),
                         "Predicted": st.column_config.TextColumn(
                             "Predicted",
@@ -940,11 +1235,11 @@ def render_page() -> None:
                         ),
                         "Certainty": st.column_config.TextColumn(
                             "Certainty",
-                            help="Model's predicted softmax probability (confidence, 0–100%) for its top-1 Predicted class.",
+                            help="Model's softmax probability (0–100%) assigned to its #1 Predicted class (NOT the true class when wrong).",
                         ),
                         "True Rank": st.column_config.NumberColumn(
                             "True Rank",
-                            help="1-based position of the True Class in the model's ranked class probabilities (1 = correct top-1 prediction; 2 = second choice; lower is better).",
+                            help="1-based position of the True Class in the model's sorted class probabilities (#1 = top-1 correct; #2 = runner-up; lower is better).",
                             format="#%d",
                         ),
                     },
