@@ -451,15 +451,7 @@ def render_class_explorer() -> None:
             help="Choose a ligand class to inspect its canonical 2D/3D structure, real cryo-EM instance gallery, and model confusion profile.",
         )
 
-        pred_objective = "val_acc"
-        if not presentation_mode and preds.available_objectives:
-            pred_objective = st.radio(
-                "Checkpoint objective",
-                preds.available_objectives,
-                horizontal=True,
-                key="ce_objective",
-                help="Select whether accuracy & confusion statistics come from val_acc or min_val_loss checkpoints.",
-            )
+        pred_objective = "min_val_loss"
 
         st.divider()
         st.markdown("#### 2. Instance Gallery")

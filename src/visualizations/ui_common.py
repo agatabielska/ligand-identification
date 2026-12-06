@@ -70,9 +70,9 @@ def get_dataset_catalog() -> DatasetCatalog:
     return build_or_load_catalog()
 
 
-@st.cache_resource(show_spinner="Loading model prediction CSVs...")
-def get_predictions_catalog(_schema_version: int = 2) -> PredictionsCatalog:
-    return load_predictions_catalog()
+@st.cache_resource(show_spinner="Loading model prediction CSVs (min_val_loss)...")
+def get_predictions_catalog(_schema_version: int = 3) -> PredictionsCatalog:
+    return load_predictions_catalog(objective_filter="min_val_loss")
 
 
 @st.cache_data(max_entries=128, show_spinner=False)

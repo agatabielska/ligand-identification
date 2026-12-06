@@ -119,7 +119,7 @@ class PredictionsCatalog:
 
     @property
     def available_objectives(self) -> list[str]:
-        return sorted({r.objective for r in self.runs}, key=lambda x: 0 if x == "val_acc" else 1)
+        return sorted({r.objective for r in self.runs}, key=lambda x: 0 if x == "min_val_loss" else 1)
 
     @property
     def available_models(self) -> list[str]:
@@ -150,7 +150,7 @@ class PredictionsCatalog:
 
     def filter_samples(
         self,
-        objective: str = "val_acc",
+        objective: str = "min_val_loss",
         preset: str = "all",
         run_a_id: str | None = None,
         run_b_id: str | None = None,
@@ -261,7 +261,7 @@ class PredictionsCatalog:
         return pd.DataFrame(rows)
 
     def get_sample_matrix(
-        self, sample_id: str, objective: str = "val_acc"
+        self, sample_id: str, objective: str = "min_val_loss"
     ) -> pd.DataFrame:
         """Return a readable Model × Dataset matrix for one ligand."""
         df = self.get_sample_rows(sample_id, objective=objective)
@@ -277,7 +277,7 @@ class PredictionsCatalog:
         return piv.reindex(index=row_order, columns=col_order).fillna("—")
 
     def get_dataset_badges(
-        self, sample_id: str, objective: str = "val_acc"
+        self, sample_id: str, objective: str = "min_val_loss"
     ) -> dict[str, dict]:
         """Return concise per-dataset summary (TU/TP/UP) for optional 5-view tile badges."""
         if sample_id not in self.sample_id_set:
@@ -315,7 +315,7 @@ class PredictionsCatalog:
     def get_class_summary(
         self,
         class_name: str,
-        objective: str = "val_acc",
+        objective: str = "min_val_loss",
         datasets: Iterable[str] | None = None,
     ) -> dict:
         """Compute per-run accuracy, mean rank, all confusions, and per-error records for one class."""
@@ -400,18 +400,26 @@ class PredictionsCatalog:
 
 def load_predictions_catalog(
     predictions_dir: Path = DEFAULT_PREDICTIONS_DIR,
+    objective_filter: str | None = "min_val_loss",
 ) -> PredictionsCatalog:
-    """Load all valid model prediction CSVs from checkpoint_predictions/."""
+    """Load valid model prediction CSVs from checkpoint_predictions/.
+
+    Defaults to ``objective_filter="min_val_loss"`` so all UI prediction tables
+    and comparisons strictly use validation-loss minimized results. Pass
+    ``objective_filter=None`` to load both objectives.
+    """
     runs: list[RunMeta] = []
     if predictions_dir.exists():
         for csv_path in sorted(predictions_dir.glob("*.csv")):
             meta = describe_prediction_file(csv_path)
             if meta is not None:
+                if objective_filter is not None and meta.objective != objective_filter:
+                    continue
                 runs.append(meta)
 
     runs.sort(
         key=lambda r: (
-            0 if r.objective == "val_acc" else 1,
+            0 if r.objective == "min_val_loss" else 1,
             DATASET_ORDER.get(r.dataset, 99),
             MODEL_ORDER.get(r.model, 99),
             r.model,

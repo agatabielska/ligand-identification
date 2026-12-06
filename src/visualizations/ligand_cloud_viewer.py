@@ -334,19 +334,12 @@ def render_page() -> None:
         ).strip()
 
         # Model/Dataset disagreement filters (Test Set only, hidden in Presentation Mode)
-        pred_objective = "val_acc"
+        pred_objective = "min_val_loss"
         pred_allowed: set[str] | None = None
         if in_test_scope:
             pred_allowed = set(preds.sample_ids)
             if not presentation_mode:
-                with st.expander("Model & Dataset Comparison Filter", expanded=True):
-                    pred_objective = st.radio(
-                        "Checkpoint objective",
-                        preds.available_objectives,
-                        horizontal=True,
-                        key="pred_objective",
-                        help="val_acc: checkpoints tuned for highest validation accuracy. min_val_loss: checkpoints tuned for lowest validation cross-entropy loss.",
-                    )
+                with st.expander("Model & Dataset Comparison Filter (min_val_loss)", expanded=True):
                     preset_map = {
                         "All evaluated test ligands": "all",
                         "Dataset disagreement (same model: ✓ vs ✗ across TU/TP/UP)": "dataset_disagreement",
@@ -1101,9 +1094,10 @@ def render_page() -> None:
                 catalog=catalog,
             )
 
-        with st.expander("Full prediction details (all objectives & models)"):
-            full_df = preds.get_sample_rows(selected_id, objective=None)
+        with st.expander("Full prediction details (min_val_loss models)"):
+            full_df = preds.get_sample_rows(selected_id, objective=pred_objective)
             if not full_df.empty:
+                full_df = full_df.drop(columns=["Objective"], errors="ignore")
                 full_df["Certainty"] = (full_df["Certainty"] * 100.0).map(lambda x: f"{x:.1f}%")
                 st.dataframe(
                     full_df,
