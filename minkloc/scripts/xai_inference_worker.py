@@ -90,6 +90,37 @@ class WorkerState(object):
         coords_batch = ME.utils.batched_coordinates(coords_list)
         feats_batch = torch.cat(feats_list, dim=0)
         st = ME.SparseTensor(feats_batch, coords_batch, device=self.device)
+        # Run heavy 3D sparse CNN backbone batched on GPU (100% batch-independent),
+        # then pool NetVLAD grouped by exact feature-count so shorter masked clouds
+        # are NEVER contaminated by zero-padding from larger masks in the same batch.
+        if hasattr(self.model, "backbone") and hasattr(self.model, "pooling"):
+            feat_st = self.model.backbone(st)
+            if hasattr(self.model.pooling, "pooling") and hasattr(
+                self.model.pooling.pooling, "net_vlad"
+            ):
+                nv = self.model.pooling.pooling.net_vlad
+                decomposed = feat_st.decomposed_features
+                bsz = len(decomposed)
+                # Group identical-length feature tensors for fast exact GPU batching
+                groups = {}
+                for idx, f_t in enumerate(decomposed):
+                    groups.setdefault(int(f_t.shape[0]), []).append((idx, f_t))
+                out_t = None
+                for length, items in groups.items():
+                    stacked = torch.stack([it[1] for it in items], dim=0)
+                    pooled = nv(stacked)
+                    if getattr(self.model, "normalize_embeddings", False):
+                        pooled = torch.nn.functional.normalize(pooled, dim=1)
+                    if out_t is None:
+                        out_t = torch.empty(
+                            (bsz, pooled.shape[1]), device=pooled.device, dtype=torch.float32
+                        )
+                    idxs = [it[0] for it in items]
+                    out_t[idxs] = pooled.float()
+                if out_t is None:
+                    return np.empty((0, self.num_classes), dtype=np.float32)
+                return out_t.detach().cpu().numpy().astype(np.float32, copy=False)
+
         logits = self.model(st).float()
         return logits.detach().cpu().numpy().astype(np.float32, copy=False)
 
