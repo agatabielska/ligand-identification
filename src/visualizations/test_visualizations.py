@@ -35,6 +35,7 @@ from src.visualizations.data_index import (
 from src.visualizations.desktop_export import build_desktop_bundle_zip, encode_mrc2014_bytes
 from src.visualizations.predictions_index import load_predictions_catalog
 from src.visualizations.viewer_builder import build_viewer_html
+from src.visualizations.xai_index import load_xai_catalog, to_signed_cloud
 
 
 SAMPLE_MULTI_CIF = """data_test
@@ -171,16 +172,17 @@ class TestDataAndPredictions(unittest.TestCase):
         self.assertGreater(len(cat), 1000)
 
         preds = load_predictions_catalog()
-        self.assertEqual(len(preds.runs), 24)
+        self.assertEqual(len(preds.runs), 12)
+        self.assertEqual(preds.available_objectives, ["min_val_loss"])
         self.assertEqual(len(preds.sample_ids), 13172)
 
-        dis = preds.filter_samples(objective="val_acc", preset="dataset_disagreement")
+        dis = preds.filter_samples(objective="min_val_loss", preset="dataset_disagreement")
         self.assertGreater(len(dis), 100)
         custom = preds.filter_samples(
-            objective="val_acc",
+            objective="min_val_loss",
             preset="a_correct_b_wrong",
-            run_a_id="MinkLoc | UP | val_acc",
-            run_b_id="MinkLoc | TU | val_acc",
+            run_a_id="MinkLoc | UP | min_val_loss",
+            run_b_id="MinkLoc | TU | min_val_loss",
         )
         self.assertGreater(len(custom), 100)
 
@@ -285,13 +287,13 @@ class TestDataAndPredictions(unittest.TestCase):
 
     def test_ccd_pca_fitting_and_class_summary(self) -> None:
         preds = load_predictions_catalog()
-        summary = preds.get_class_summary("ATP", objective="val_acc")
+        summary = preds.get_class_summary("ATP", objective="min_val_loss")
         self.assertGreater(len(summary["sample_ids"]), 10)
         self.assertFalse(summary["per_run_df"].empty)
         self.assertFalse(summary["top_confusions_df"].empty)
         self.assertGreater(len(summary["errors_by_predicted"]), 0)
 
-        up_only = preds.get_class_summary("ATP", objective="val_acc", datasets=["UP"])
+        up_only = preds.get_class_summary("ATP", objective="min_val_loss", datasets=["UP"])
         self.assertTrue(set(up_only["per_run_df"]["Dataset"].unique()) <= {"UP"})
         for err_list in up_only["errors_by_predicted"].values():
             self.assertTrue(all(e["dataset"] == "UP" for e in err_list))
@@ -317,6 +319,38 @@ class TestDataAndPredictions(unittest.TestCase):
         )
         self.assertIn("Predicted: ADP", html)
         self.assertNotIn("__PAYLOAD__", html)
+
+    def test_signed_xai_cloud_and_diverging_viewer_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p_sparse = Path(td) / "sparse.npz"
+            np.savez(
+                p_sparse,
+                indices=np.array([[2, 3, 4], [5, 6, 7], [8, 9, 10]], dtype=np.int64),
+                values=np.array([0.5, 1.0, 0.8], dtype=np.float32),
+                shape=np.array([15, 15, 15], dtype=np.int64),
+            )
+            c = load_cloud(p_sparse, "unthresholded_probabilistic")
+            scores = np.array([-2.0, 0.0, 2.0], dtype=np.float32)
+            signed_c, scale = to_signed_cloud(c, scores, clip_pct=100.0)
+            self.assertAlmostEqual(scale, 2.0, places=4)
+            np.testing.assert_allclose(signed_c.values_norm, [0.0, 0.5, 1.0], atol=1e-5)
+
+            html = build_viewer_html(
+                aligned=None,
+                clouds=[signed_c],
+                shape_xyz=signed_c.shape_xyz,
+                options={"cloud_mode": "points", "theme": "light", "layout": "strip", "show_molecule": False},
+                panel_color_modes=["diverging"],
+                panel_colormaps=["bwr"],
+                panel_signed_scales=[scale],
+            )
+            self.assertIn('"color_mode": "diverging"', html)
+            self.assertIn('"colormap": "bwr"', html)
+            self.assertIn("Signed XAI Attribution", html)
+
+            # Empty directory loads cleanly with has_data=False
+            empty_xai = load_xai_catalog(Path(td) / "no_maps")
+            self.assertFalse(empty_xai.has_data)
 
 
 class TestStreamlitAppEndToEnd(unittest.TestCase):
