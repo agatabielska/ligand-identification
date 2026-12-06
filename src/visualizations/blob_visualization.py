@@ -130,7 +130,7 @@ def plot_html(
     max_points: int = 50000,
     colormap: str = "ice",
     density_alpha: bool = True,
-    noise_visibility: float = 0.0,
+    alpha_boost: float = 0.0,
     theme: str = "light",
     point_size: float = 4.5,
 ) -> str:
@@ -190,7 +190,7 @@ def plot_html(
         "colormap": colormap,
         "cloud_opacity": float(alpha),
         "density_alpha": bool(density_alpha),
-        "noise_visibility": float(noise_visibility),
+        "alpha_boost": float(alpha_boost),
         "point_size": float(point_size),
         "sphere_radius": 0.14,
         "presentation_mode": True,
@@ -268,15 +268,14 @@ pg_density_alpha = st.sidebar.checkbox(
     key="pg_density_alpha",
     help="Fades low/near-zero values to transparent so dense inner structure stays clearly visible.",
 )
-pg_noise_visibility = st.sidebar.slider(
-    "Low-density noise alpha",
+pg_alpha_boost = st.sidebar.slider(
+    "Alpha boost (+x to all points)",
     0.0,
     1.0,
     0.0,
-    0.05,
-    disabled=(not pg_density_alpha),
-    key="pg_noise_vis",
-    help="Boosts visibility of faint near-zero noise voxels (0.0 = default clean core; increase toward 1.0 to show the full extent of background noise).",
+    0.01,
+    key="pg_alpha_boost",
+    help="Adds +x directly to the alpha channel of every point (clamped to 1.0). Default 0.0 keeps faint noise subtle; try +0.02 to +0.15 to reveal background noise.",
 )
 pg_point_size = st.sidebar.slider("Point size", 1.5, 10.0, 4.5, 0.5, key="pg_point_size")
 pg_cap_map = {"20,000 pts": 20000, "50,000 pts (Recommended)": 50000, "100,000 pts": 100000, "All points": 0}
@@ -412,7 +411,7 @@ if uploaded_file is not None:
                             max_points=pg_max_points,
                             colormap=pg_colormap,
                             density_alpha=pg_density_alpha,
-                            noise_visibility=pg_noise_visibility,
+                            alpha_boost=pg_alpha_boost,
                             theme=pg_theme,
                             point_size=pg_point_size,
                         ),

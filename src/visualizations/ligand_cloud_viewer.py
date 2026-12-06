@@ -569,14 +569,13 @@ def render_page() -> None:
             value=True,
             help="Makes low-density background noise faint so the chemical structure remains clearly visible inside raw blobs.",
         )
-        noise_visibility = st.slider(
-            "Low-density noise alpha",
+        alpha_boost = st.slider(
+            "Alpha boost (+x to all points)",
             0.0,
             1.0,
             0.0,
-            0.05,
-            disabled=(not density_alpha or cloud_mode != "points"),
-            help="Boosts the visibility of faint outer noise voxels (0.0 = default clean core; increase toward 1.0 to reveal the full spatial extent of background noise).",
+            0.01,
+            help="Adds +x directly to the alpha channel of every point (clamped to 1.0). Default 0.0 keeps faint noise subtle; try +0.02 to +0.15 to clearly reveal the outer noise halo.",
         )
         point_size = st.slider("Point size", 1.5, 10.0, 4.5, 0.5) if cloud_mode == "points" else 4.5
         sphere_radius = st.slider("Sphere radius (Å)", 0.05, 0.35, 0.14, 0.01) if cloud_mode == "spheres" else 0.14
@@ -781,7 +780,7 @@ def render_page() -> None:
         "colormap": colormap,
         "cloud_opacity": cloud_opacity,
         "density_alpha": density_alpha,
-        "noise_visibility": noise_visibility,
+        "alpha_boost": alpha_boost,
         "point_size": point_size,
         "sphere_radius": sphere_radius,
         "presentation_mode": presentation_mode,

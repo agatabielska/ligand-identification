@@ -509,6 +509,7 @@ function buildCloudObject(panel) {
   const coords = decodeBase64(panel.coords_b64, Float32Array);
   const valsU8 = decodeBase64(panel.vals_b64, Uint8Array);
   const alpha = opts.cloud_opacity ?? 0.55;
+  const alphaBoost = Math.max(0.0, Math.min(1.0, opts.alpha_boost ?? opts.noise_visibility ?? 0.0));
   const col = new THREE.Color();
 
   if (mode === 'isosurface' && panel.grid_b64) {
@@ -541,7 +542,7 @@ function buildCloudObject(panel) {
         new THREE.MeshStandardMaterial({
           color: col.clone(),
           transparent: true,
-          opacity: Math.min(0.85, alpha * opMult[li]),
+          opacity: Math.min(0.95, alpha * opMult[li] + alphaBoost),
           depthWrite: false,
           side: THREE.DoubleSide,
           roughness: 0.45,
@@ -566,12 +567,13 @@ function buildCloudObject(panel) {
     const step = n > maxSpheres ? n / maxSpheres : 1;
     const count = Math.floor(n / step);
     const radius = opts.sphere_radius ?? 0.14;
+    const sphereAlpha = Math.min(1.0, alpha + alphaBoost);
     const mat = new THREE.MeshStandardMaterial({
       roughness: 0.5,
       metalness: 0.05,
-      transparent: alpha < 0.99,
-      opacity: alpha,
-      depthWrite: alpha >= 0.99,
+      transparent: sphereAlpha < 0.99,
+      opacity: sphereAlpha,
+      depthWrite: sphereAlpha >= 0.99,
     });
     const inst = new THREE.InstancedMesh(sharedSphereCloudGeo, mat, count);
     const m4 = new THREE.Matrix4();
@@ -623,7 +625,7 @@ function buildCloudObject(panel) {
       uSize: { value: ptSize },
       uOpacity: { value: alpha },
       uDensAlpha: { value: densAlpha },
-      uNoiseVis: { value: Math.max(0.0, Math.min(1.0, opts.noise_visibility ?? 0.0)) },
+      uAlphaBoost: { value: alphaBoost },
       uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
     },
     vertexShader: `
@@ -646,15 +648,15 @@ function buildCloudObject(panel) {
       varying float vVal;
       uniform float uOpacity;
       uniform float uDensAlpha;
-      uniform float uNoiseVis;
+      uniform float uAlphaBoost;
       void main() {
         vec2 uv = gl_PointCoord - vec2(0.5);
         float r2 = dot(uv, uv);
         if (r2 > 0.25) discard;
         float soft = smoothstep(0.25, 0.14, r2);
         float curve = pow(clamp(vVal, 0.015, 1.0), 1.45);
-        float w = mix(1.0, mix(curve, 1.0, uNoiseVis), uDensAlpha);
-        float a = uOpacity * w * soft;
+        float w = mix(1.0, curve, uDensAlpha);
+        float a = clamp(uOpacity * w + uAlphaBoost, 0.0, 1.0) * soft;
         if (a < 0.004) discard;
         gl_FragColor = vec4(vColor, a);
       }

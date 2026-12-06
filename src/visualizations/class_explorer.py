@@ -299,15 +299,14 @@ def render_class_explorer() -> None:
         cmap_map = {"Ice / Cyan": "ice", "Viridis": "viridis", "Plasma": "plasma", "Cividis": "cividis", "Inferno": "inferno", "Slate / Gray": "slate"}
         colormap = cmap_map[st.selectbox("Density colormap", list(cmap_map.keys()), index=0, key="ce_cmap")]
         cloud_opacity = st.slider("Cloud opacity", 0.05, 1.0, 0.65, 0.05, key="ce_op")
-        noise_visibility = st.slider(
-            "Low-density noise alpha",
+        alpha_boost = st.slider(
+            "Alpha boost (+x to all points)",
             0.0,
             1.0,
             0.0,
-            0.05,
-            disabled=(cloud_mode != "points"),
-            key="ce_noise_vis",
-            help="Boosts visibility of faint outer noise voxels (0.0 = default clean core; increase toward 1.0 to show the full extent of background noise).",
+            0.01,
+            key="ce_alpha_boost",
+            help="Adds +x directly to the alpha channel of every point (clamped to 1.0). Default 0.0 keeps faint noise subtle; try +0.02 to +0.15 to show the full extent of background noise.",
         )
         theme = "dark" if st.radio("Canvas background", ["Light", "Dark"], horizontal=True, index=0, key="ce_theme") == "Dark" else "light"
 
@@ -324,7 +323,7 @@ def render_class_explorer() -> None:
         "colormap": colormap,
         "cloud_opacity": cloud_opacity,
         "density_alpha": True,
-        "noise_visibility": noise_visibility,
+        "alpha_boost": alpha_boost,
         "point_size": 4.5,
         "sphere_radius": 0.14,
         "presentation_mode": True,
