@@ -331,6 +331,11 @@ def render_class_explorer() -> None:
         st.error("No `.npz` blob files found in configured dataset directories.")
         return
 
+    # Apply any pending class jump triggered by dataframe cell click before sidebar selectbox renders
+    pending_cls = st.session_state.pop("_ce_pending_class", None)
+    if pending_cls:
+        st.session_state["ce_selected_class"] = pending_cls
+
     with st.sidebar:
         st.markdown("### 🔬 Class Explorer")
         presentation_mode = st.toggle(
@@ -720,47 +725,87 @@ def render_class_explorer() -> None:
         with col_conf:
             conf_df = filtered_summary["top_confusions_df"]
             st.caption(
-                f"All error classes across **{', '.join(active_ds)}** "
-                f"({filtered_summary['total_errors']:,} total errors across {len(conf_df)} classes):"
+                f"Errors across **{', '.join(active_ds)}** "
+                f"({filtered_summary['total_errors']:,} total errors across {len(conf_df)} classes). "
+                "Click **Compare** to open the error-example popout, or **Show class** to open that class."
             )
             if conf_df.empty:
                 st.success(f"Zero errors on `{selected_class}` for {', '.join(active_ds)} ({pred_objective})!")
             else:
-                # Header row for per-error-class list
-                eh = st.columns([1.0, 0.75, 0.8, 1.1, 1.15])
-                eh[0].markdown("**Confused As**")
-                eh[1].markdown("**Errors**")
-                eh[2].markdown("**Share**")
-                eh[3].markdown("**Compare**")
-                eh[4].markdown("**Inspect**")
-
                 errors_by_pred = filtered_summary["errors_by_predicted"]
+                display_conf = conf_df.copy()
+                display_conf["Compare"] = "Compare ↗"
+                display_conf["Show class"] = "Show class →"
+
+                def _link_style(_val: Any) -> str:
+                    return "color: #2563eb; text-decoration: underline; font-weight: 500;"
+
+                conf_key = f"ce_conf_df_{selected_class}_{pred_objective}_{'_'.join(active_ds)}"
+                event = st.dataframe(
+                    display_conf.style.map(_link_style, subset=["Compare", "Show class"]),
+                    hide_index=True,
+                    width="stretch",
+                    key=conf_key,
+                    on_select="rerun",
+                    selection_mode="single-cell",
+                    column_config={
+                        "Confused As": st.column_config.TextColumn(
+                            "Confused As",
+                            help="Wrong ligand class predicted instead of the true class.",
+                        ),
+                        "Error Count": st.column_config.NumberColumn(
+                            "Error Count",
+                            help="Number of model × dataset predictions that made this specific confusion.",
+                        ),
+                        "Share of Errors (%)": st.column_config.NumberColumn(
+                            "Share of Errors (%)",
+                            help="Percentage of all errors on this class attributed to this confusion.",
+                            format="%.1f%%",
+                        ),
+                        "Compare": st.column_config.TextColumn(
+                            "Compare",
+                            help="Click this cell to open the synchronized 3D comparison popout with all error examples and rank/probability stats.",
+                        ),
+                        "Show class": st.column_config.TextColumn(
+                            "Show class",
+                            help="Click this cell to jump straight to this confused class in Class Explorer.",
+                        ),
+                    },
+                )
+
+                cells = event.selection.get("cells", []) if event and event.selection else []
+                selected_err_cls: str | None = None
                 triggered_compare: str | None = None
-                box_h = min(380, max(120, len(conf_df) * 46 + 16))
-                with st.container(height=box_h):
-                    for _, row in conf_df.iterrows():
-                        target_cls = str(row["Confused As"])
-                        err_cnt = int(row["Error Count"])
-                        err_pct = float(row["Share of Errors (%)"])
-                        rcols = st.columns([1.0, 0.75, 0.8, 1.1, 1.15])
-                        rcols[0].markdown(f"<div style='padding-top:6px;font-weight:700;'><code>{html_lib.escape(target_cls)}</code></div>", unsafe_allow_html=True)
-                        rcols[1].markdown(f"<div style='padding-top:6px;'>{err_cnt:,}</div>", unsafe_allow_html=True)
-                        rcols[2].markdown(f"<div style='padding-top:6px;'>{err_pct:.1f}%</div>", unsafe_allow_html=True)
-                        if rcols[3].button(
-                            "🔍 Compare",
-                            key=f"cmp_err_{selected_class}_{target_cls}_{'_'.join(active_ds)}",
-                            width="stretch",
-                            help=f"Compare `{selected_class}` vs `{target_cls}` in 3D across all {err_cnt} error examples with full rank & probability stats.",
-                        ):
-                            triggered_compare = target_cls
-                        rcols[4].button(
-                            "🔬 Show class",
-                            key=f"show_err_cls_{selected_class}_{target_cls}_{'_'.join(active_ds)}",
-                            width="stretch",
-                            on_click=_jump_to_class,
-                            args=(target_cls,),
-                            help=f"Switch Class Explorer directly to `{target_cls}`.",
-                        )
+                if cells:
+                    row_idx, col_name = cells[0]
+                    if 0 <= row_idx < len(display_conf):
+                        selected_err_cls = str(display_conf.iloc[row_idx]["Confused As"])
+                        cell_sig = (conf_key, row_idx, col_name)
+                        if st.session_state.get("_ce_last_conf_cell") != cell_sig:
+                            st.session_state["_ce_last_conf_cell"] = cell_sig
+                            if col_name == "Show class":
+                                st.session_state["_ce_pending_class"] = selected_err_cls
+                                st.rerun()
+                            else:
+                                triggered_compare = selected_err_cls
+                else:
+                    st.session_state["_ce_last_conf_cell"] = None
+
+                if selected_err_cls is not None:
+                    ac1, ac2 = st.columns(2)
+                    if ac1.button(
+                        f"🔍 Compare `{selected_class}` vs `{selected_err_cls}`",
+                        key=f"reopen_cmp_{conf_key}_{selected_err_cls}",
+                        width="stretch",
+                    ):
+                        triggered_compare = selected_err_cls
+                    ac2.button(
+                        f"🔬 Show class `{selected_err_cls}`",
+                        key=f"reopen_show_{conf_key}_{selected_err_cls}",
+                        width="stretch",
+                        on_click=_jump_to_class,
+                        args=(selected_err_cls,),
+                    )
 
                 if triggered_compare is not None:
                     open_class_confusion_dialog(

@@ -366,19 +366,12 @@ class TestStreamlitAppEndToEnd(unittest.TestCase):
         self.assertEqual(len(at.exception), 0)
         self.assertTrue(at.session_state["ce_ds_TU"])
 
-        # Clicking per-error-class '🔍 Compare' opens the error-example comparison dialog cleanly
-        cmp_btns = [b for b in at.button if b.label == "🔍 Compare"]
-        self.assertGreater(len(cmp_btns), 0)
-        cmp_btns[0].click().run()
-        self.assertEqual(len(at.exception), 0, f"Confusion dialog exceptions: {at.exception}")
-
-        # Clicking '🔬 Show class' jumps cleanly to the confused class
-        show_btns = [b for b in at.button if b.label == "🔬 Show class"]
-        self.assertGreater(len(show_btns), 0)
-        prev_cls = at.session_state["ce_selected_class"]
-        show_btns[0].click().run()
-        self.assertEqual(len(at.exception), 0, f"Show class jump exception: {at.exception}")
-        self.assertNotEqual(at.session_state["ce_selected_class"], prev_cls)
+        # Performance & Confusions are both rendered as clean st.dataframe tables (with Compare & Show class links)
+        self.assertGreaterEqual(len(at.dataframe), 2)
+        conf_table_df = at.dataframe[-1].value
+        self.assertIn("Compare", conf_table_df.columns)
+        self.assertIn("Show class", conf_table_df.columns)
+        self.assertGreater(len(conf_table_df), 0)
 
 
 if __name__ == "__main__":
