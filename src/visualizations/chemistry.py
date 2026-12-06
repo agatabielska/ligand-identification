@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
+from scipy.spatial import cKDTree
 
 from src.visualizations.data_index import CACHE_DIR, VOXEL_SIZE_ANGSTROM, CloudData
 
@@ -908,6 +909,133 @@ def apply_rigid_transform_to_cloud(
         vmax=cloud.vmax,
         is_sparse=cloud.is_sparse,
         density_sampled=cloud.density_sampled,
+    )
+
+
+def fetch_ccd_ideal_structure(comp_id: str) -> LigandStructure:
+    """Fetch and parse the official RCSB CCD ideal 3D chemical structure for any ligand class code."""
+    code = comp_id.strip().upper()
+    ccd_text = fetch_ccd_cif(code)
+    if not ccd_text:
+        raise RuntimeError(f"Could not fetch CCD ideal structure for ligand code '{code}'.")
+    struct = parse_ligand_from_cif(
+        cif_text=ccd_text,
+        sample_id=f"CCD_{code}",
+        pdb_id="CCD",
+        chain="",
+        resseq="",
+        comp_id=code,
+        source="rcsb_ccd_ideal",
+        ccd_cif_text=ccd_text,
+    )
+    if not struct.atoms:
+        raise RuntimeError(f"Parsed 0 atoms from CCD file for '{code}'.")
+    return struct
+
+
+def _principal_frame(pts: np.ndarray, weights: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(centroid, right_handed_axes_3x3)`` with columns sorted by descending variance."""
+    pts64 = pts.astype(np.float64)
+    if weights is not None and len(weights) == len(pts64) and float(weights.sum()) > 0:
+        w = weights.astype(np.float64)
+        w = w / w.sum()
+        ctr = (pts64 * w[:, None]).sum(axis=0)
+        centered = pts64 - ctr
+        cov = (centered * w[:, None]).T @ centered
+    else:
+        ctr = pts64.mean(axis=0)
+        centered = pts64 - ctr
+        cov = (centered.T @ centered) / max(len(pts64), 1)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    order = np.argsort(eigvals)[::-1]
+    V = eigvecs[:, order]
+    if np.linalg.det(V) < 0:
+        V[:, 2] *= -1.0
+    return ctr, V
+
+
+def orient_structure_to_cloud(
+    structure: LigandStructure,
+    cloud_coords_xyz: np.ndarray,
+    cloud_values: np.ndarray | None = None,
+    target_center_xyz: np.ndarray | None = None,
+    auto_rotate: bool = True,
+) -> AlignedLigand:
+    """Place a chemical structure at exact 1:1 Ångström scale inside a point cloud.
+
+    Centers the molecule's heavy-atom centroid on ``target_center_xyz`` (or the cloud's
+    density-weighted centroid) and, when ``auto_rotate=True``, tests the 4 proper right-handed
+    principal-axis alignments (det(R) = +1, zero mirroring or scaling) to pick the orientation
+    that best fits the point cloud.
+    """
+    all_xyz = np.array([[a.x, a.y, a.z] for a in structure.atoms], dtype=np.float64)
+    heavy_mask = np.array([a.element.upper() != "H" for a in structure.atoms], dtype=bool)
+    if not np.any(heavy_mask):
+        heavy_mask = np.ones(len(structure.atoms), dtype=bool)
+    heavy_xyz = all_xyz[heavy_mask]
+
+    if len(cloud_coords_xyz) > 0:
+        c_cloud, v_cloud = _principal_frame(cloud_coords_xyz, cloud_values)
+    else:
+        c_cloud = np.zeros(3, dtype=np.float64)
+        v_cloud = np.eye(3, dtype=np.float64)
+
+    dst_center = target_center_xyz.astype(np.float64) if target_center_xyz is not None else c_cloud
+    c_mol, v_mol = _principal_frame(heavy_xyz)
+
+    best_coords = all_xyz - c_mol + dst_center
+    best_hit = 0.0
+
+    if len(cloud_coords_xyz) > 0:
+        tree = cKDTree(cloud_coords_xyz.astype(np.float64))
+        if auto_rotate and len(heavy_xyz) >= 3:
+            sign_combos = (
+                (1.0, 1.0, 1.0),
+                (1.0, -1.0, -1.0),
+                (-1.0, 1.0, -1.0),
+                (-1.0, -1.0, 1.0),
+            )
+            best_score = np.inf
+            for signs in sign_combos:
+                R = v_cloud @ np.diag(signs) @ v_mol.T
+                cand_all = (all_xyz - c_mol) @ R.T + dst_center
+                cand_heavy = cand_all[heavy_mask]
+                dists, _ = tree.query(cand_heavy)
+                mean_d = float(dists.mean())
+                if mean_d < best_score:
+                    best_score = mean_d
+                    best_coords = cand_all
+                    best_hit = float((dists <= 1.2).mean())
+        else:
+            dists, _ = tree.query(best_coords[heavy_mask])
+            best_hit = float((dists <= 1.2).mean())
+
+    return AlignedLigand(
+        structure=structure,
+        coords_xyz=best_coords.astype(np.float32),
+        translation_xyz=(dst_center - c_mol).astype(np.float32),
+        xcorr_shift_voxels_zyx=(0, 0, 0),
+        heavy_in_density_frac=best_hit,
+        alignment_method="pca_cloud_fit" if auto_rotate else "centroid_only",
+    )
+
+
+def apply_rigid_transform_to_ligand(
+    aligned: AlignedLigand,
+    transform: RigidCoOrientation,
+) -> AlignedLigand:
+    """Apply a proper 3D rigid transform to an AlignedLigand's coordinates."""
+    pts = aligned.coords_xyz.astype(np.float64)
+    transformed = ((pts - transform.src_center) @ transform.rotation.T + transform.dst_center).astype(
+        np.float32
+    )
+    return AlignedLigand(
+        structure=aligned.structure,
+        coords_xyz=transformed,
+        translation_xyz=aligned.translation_xyz,
+        xcorr_shift_voxels_zyx=aligned.xcorr_shift_voxels_zyx,
+        heavy_in_density_frac=aligned.heavy_in_density_frac,
+        alignment_method=f"{aligned.alignment_method}+kabsch",
     )
 
 

@@ -41,11 +41,14 @@ def _encode_panel(
     cloud: CloudData | None,
     cloud_mode: str,
     badge: dict[str, Any] | None = None,
+    molecule: AlignedLigand | None = None,
+    title_override: str | None = None,
+    subtitle_override: str | None = None,
 ) -> dict[str, Any]:
     if cloud is None:
-        return {
+        entry: dict[str, Any] = {
             "key": "none",
-            "label": "Chemical Structure Only",
+            "label": title_override or "Chemical Structure Only",
             "n": 0,
             "total": 0,
             "displayed": 0,
@@ -54,11 +57,16 @@ def _encode_panel(
             "vals_b64": "",
             "badge": None,
         }
+        if subtitle_override:
+            entry["subtitle"] = subtitle_override
+        if molecule is not None:
+            entry["molecule"] = structure_to_viewer_payload(molecule)
+        return entry
 
     vals_u8 = np.rint(np.clip(cloud.values_norm, 0.0, 1.0) * 255.0).astype(np.uint8)
-    entry: dict[str, Any] = {
+    entry = {
         "key": cloud.key,
-        "label": cloud.label,
+        "label": title_override or cloud.label,
         "n": int(cloud.displayed_count),
         "total": int(cloud.total_nonzero),
         "displayed": int(cloud.displayed_count),
@@ -67,6 +75,10 @@ def _encode_panel(
         "vals_b64": _b64_array(vals_u8),
         "badge": badge,
     }
+    if subtitle_override:
+        entry["subtitle"] = subtitle_override
+    if molecule is not None:
+        entry["molecule"] = structure_to_viewer_payload(molecule)
 
     if cloud_mode == "isosurface" and cloud.displayed_count > 0:
         # Splat onto a manageable ~0.4 Å grid so MarchingCubes runs smoothly across all 5 panels
@@ -94,19 +106,34 @@ def build_viewer_html(
     height: int = 700,
     export_filename: str = "ligand_view",
     dataset_badges: dict[str, dict[str, Any]] | None = None,
+    panel_molecules: list[AlignedLigand | None] | None = None,
+    panel_titles: list[str | None] | None = None,
+    panel_subtitles: list[str | None] | None = None,
 ) -> str:
     """Assemble the complete self-contained HTML page for Streamlit components.html()."""
     cloud_mode = options.get("cloud_mode", "points")
     badges = dataset_badges or {}
 
     panels_payload = []
-    for c in clouds:
+    for idx, c in enumerate(clouds):
         badge = None
         if c is not None:
             spec = CLOUD_SPEC_BY_KEY.get(c.key)
             if spec and spec.pred_dataset_code and spec.pred_dataset_code in badges:
                 badge = badges[spec.pred_dataset_code]
-        panels_payload.append(_encode_panel(c, cloud_mode=cloud_mode, badge=badge))
+        p_mol = panel_molecules[idx] if (panel_molecules and idx < len(panel_molecules)) else None
+        p_title = panel_titles[idx] if (panel_titles and idx < len(panel_titles)) else None
+        p_sub = panel_subtitles[idx] if (panel_subtitles and idx < len(panel_subtitles)) else None
+        panels_payload.append(
+            _encode_panel(
+                c,
+                cloud_mode=cloud_mode,
+                badge=badge,
+                molecule=p_mol,
+                title_override=p_title,
+                subtitle_override=p_sub,
+            )
+        )
 
     grid_span_xyz = [round(float(s) * VOXEL_SIZE_ANGSTROM, 3) for s in shape_xyz]
     payload: dict[str, Any] = {

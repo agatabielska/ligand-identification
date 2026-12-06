@@ -201,14 +201,19 @@ function decodeBase64(b64, TypedArrayCtor) {
 
 // ---- Compute shared world center & bounding radius (Ångström) ----
 const gridSpan = PAYLOAD.grid_span_xyz || [15, 15, 15];
-const mol = PAYLOAD.molecule;
+const panels = PAYLOAD.panels || [];
+const globalMol = PAYLOAD.molecule;
+const hasPerPanelMols = panels.some(p => p.molecule != null);
+const panelMolOf = (p) => (p.molecule !== undefined && p.molecule !== null) ? p.molecule : globalMol;
+
 let center = new THREE.Vector3(gridSpan[0] / 2, gridSpan[1] / 2, gridSpan[2] / 2);
 let sceneRadius = Math.max(gridSpan[0], gridSpan[1], gridSpan[2]) * 0.55;
 
-if (mol && mol.atoms && mol.atoms.length > 0) {
+const firstMol = (panels.length > 0 ? panelMolOf(panels[0]) : null) || globalMol;
+if (firstMol && firstMol.atoms && firstMol.atoms.length > 0) {
   let minX = Infinity, minY = Infinity, minZ = Infinity;
   let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  for (const a of mol.atoms) {
+  for (const a of firstMol.atoms) {
     if (a.el === 'H' && !opts.show_hydrogens) continue;
     if (a.x < minX) minX = a.x; if (a.x > maxX) maxX = a.x;
     if (a.y < minY) minY = a.y; if (a.y > maxY) maxY = a.y;
@@ -216,18 +221,33 @@ if (mol && mol.atoms && mol.atoms.length > 0) {
   }
   if (isFinite(minX)) {
     center.set((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2);
-    const molSpan = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ);
-    sceneRadius = Math.max(molSpan * 0.65, Math.max(...gridSpan) * 0.42, 4.0);
   }
 }
 
-// ---- Build real chemical structure Group (reusable builder per scene) ----
-// Precompute pickable atom list & bond descriptions for fast multi-viewport hover raycasting
-const pickAtoms = [];
-const atomBondSummary = [];
-if (mol && mol.atoms && mol.atoms.length > 0) {
-  const atoms = mol.atoms;
-  const bonds = mol.bonds || [];
+// Expand shared sceneRadius so ALL panel molecules fit cleanly at the exact same physical Ångström scale
+let maxDistFromCenter = 0;
+const allMolsToFit = hasPerPanelMols ? panels.map(panelMolOf).filter(Boolean) : (globalMol ? [globalMol] : []);
+for (const m of allMolsToFit) {
+  if (!m || !m.atoms) continue;
+  for (const a of m.atoms) {
+    if (a.el === 'H' && !opts.show_hydrogens) continue;
+    const d = Math.hypot(a.x - center.x, a.y - center.y, a.z - center.z);
+    if (d > maxDistFromCenter) maxDistFromCenter = d;
+  }
+}
+if (maxDistFromCenter > 0) {
+  sceneRadius = Math.max(maxDistFromCenter * 1.35, Math.max(...gridSpan) * 0.42, 4.0);
+}
+
+// ---- Build real chemical structure Group & pick list (per panel or shared) ----
+function buildPickData(molObj) {
+  const pickList = [];
+  const bondSumm = [];
+  if (!molObj || !molObj.atoms || molObj.atoms.length === 0) {
+    return { pickList, bondSumm };
+  }
+  const atoms = molObj.atoms;
+  const bonds = molObj.bonds || [];
   const adjInfo = atoms.map(() => []);
   const orderNames = { 1: 'single', 2: 'double', 3: 'triple' };
   for (const b of bonds) {
@@ -241,11 +261,11 @@ if (mol && mol.atoms && mol.atoms.length > 0) {
     const a = atoms[i];
     const visNbrs = adjInfo[i].filter(n => atoms[n.idx].el !== 'H' || showH);
     if (visNbrs.length === 0) {
-      atomBondSummary[i] = 'Unbonded atom / ion';
+      bondSumm[i] = 'Unbonded atom / ion';
     } else {
       const parts = visNbrs.slice(0, 5).map(n => `${atoms[n.idx].id} (${n.type})`);
       if (visNbrs.length > 5) parts.push(`+${visNbrs.length - 5} more`);
-      atomBondSummary[i] = parts.join(', ');
+      bondSumm[i] = parts.join(', ');
     }
     if (a.el === 'H' && !showH) continue;
     const vdw = VDW_RADII[a.el] || 1.70;
@@ -255,25 +275,24 @@ if (mol && mol.atoms && mol.atoms.length > 0) {
     else if (rep === 'sticks') pickR = isIso ? Math.max(0.48, vdw * 0.36) : 0.36;
     else if (rep === 'wireframe') pickR = 0.40;
     else pickR = isIso ? Math.max(0.52, vdw * 0.38) : Math.max(0.32, Math.min(0.58, vdw * 0.28));
-    pickAtoms.push({
-      idx: i,
-      atom: a,
-      pickR,
-    });
+    pickList.push({ idx: i, atom: a, pickR });
   }
+  return { pickList, bondSumm };
 }
+
 let hoveredAtomIdx = -1;
+let hoveredTileIdx = -1;
 let badgeHitBoxes = []; // [{x, y, w, h, label, badge}]
 const sharedAtomGeo = new THREE.SphereGeometry(1, 24, 18);
 const sharedCylGeo = new THREE.CylinderGeometry(1, 1, 1, 14, 1, false);
 const sharedSphereCloudGeo = new THREE.IcosahedronGeometry(1, 1);
 
-function buildMoleculeGroup() {
+function buildMoleculeGroup(molObj) {
   const group = new THREE.Group();
-  if (!opts.show_molecule || !mol || !mol.atoms || mol.atoms.length === 0) return group;
+  if (!opts.show_molecule || !molObj || !molObj.atoms || molObj.atoms.length === 0) return group;
 
-  const atoms = mol.atoms;
-  const bonds = mol.bonds || [];
+  const atoms = molObj.atoms;
+  const bonds = molObj.bonds || [];
   const rep = opts.chem_rep || 'ball_and_stick';
   const showH = !!opts.show_hydrogens;
 
@@ -647,8 +666,7 @@ function buildCloudObject(panel) {
   return pts;
 }
 
-// ---- Create one scene per panel (sharing lights & aligned molecule) ----
-const panels = PAYLOAD.panels || [];
+// ---- Create one scene per panel (sharing lights, with global or per-panel aligned molecule) ----
 const panelScenes = panels.map((p) => {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(isDark ? '#0f172a' : '#ffffff');
@@ -673,10 +691,12 @@ const panelScenes = panels.map((p) => {
     scene.add(boxLine);
   }
 
-  scene.add(buildMoleculeGroup());
+  const pMol = panelMolOf(p);
+  const pickData = buildPickData(pMol);
+  scene.add(buildMoleculeGroup(pMol));
   const cloudObj = buildCloudObject(p);
   if (cloudObj) scene.add(cloudObj);
-  return { panel: p, scene, cloudObj };
+  return { panel: p, scene, cloudObj, mol: pMol, pickList: pickData.pickList, bondSumm: pickData.bondSumm };
 });
 
 // ---- Renderer, Shared Camera, and Shared OrbitControls ----
@@ -709,7 +729,7 @@ setCameraView(new THREE.Vector3(1.1, 0.85, 1.25));
 function computeTiles(W, H) {
   const n = panelScenes.length;
   if (n <= 1) return [{ x: 0, y: 0, w: W, h: H }];
-  if (opts.layout === 'strip') {
+  if (opts.layout === 'strip' || n === 2 || n === 3) {
     const tw = W / n;
     return panelScenes.map((_, i) => ({ x: i * tw, y: 0, w: tw, h: H }));
   }
@@ -750,13 +770,12 @@ function drawOverlay(ctx, W, H, scale, tiles) {
   const pillBg = isDark ? 'rgba(15,23,42,0.72)' : 'rgba(255,255,255,0.82)';
 
   const proj = new THREE.Vector3();
-  const visibleAtoms = (opts.show_labels && opts.show_molecule && mol && mol.atoms)
-    ? mol.atoms.filter(a => a.el !== 'H' || opts.show_hydrogens)
-    : [];
   if (ctx === ovCtx) badgeHitBoxes = [];
 
   tiles.forEach((tile, idx) => {
-    const p = panelScenes[idx].panel;
+    const ps = panelScenes[idx];
+    const p = ps.panel;
+    const pMol = ps.mol;
     // Tile border
     if (tiles.length > 1) {
       ctx.strokeStyle = borderCol;
@@ -767,11 +786,13 @@ function drawOverlay(ctx, W, H, scale, tiles) {
     // Tile header pill
     const headerX = tile.x + 10;
     const headerY = tile.y + 10;
-    const countTxt = p.key === 'none'
-      ? 'Chemical structure only'
-      : (p.displayed < p.total
-          ? `${p.displayed.toLocaleString()} / ${p.total.toLocaleString()} pts`
-          : `${p.total.toLocaleString()} pts`);
+    const countTxt = p.subtitle
+      ? p.subtitle
+      : (p.key === 'none'
+          ? 'Chemical structure only'
+          : (p.displayed < p.total
+              ? `${p.displayed.toLocaleString()} / ${p.total.toLocaleString()} pts`
+              : `${p.total.toLocaleString()} pts`));
     ctx.font = '600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
     const wTitle = ctx.measureText(p.label).width;
     ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
@@ -822,9 +843,10 @@ function drawOverlay(ctx, W, H, scale, tiles) {
       }
     }
 
-    // Highlight hovered atom across ALL synchronized tiles simultaneously!
-    if (hoveredAtomIdx >= 0 && opts.show_molecule && mol && mol.atoms && mol.atoms[hoveredAtomIdx]) {
-      const ha = mol.atoms[hoveredAtomIdx];
+    // Highlight hovered atom (across ALL synced tiles when sharing one molecule, or in active tile when comparing distinct molecules)
+    const shouldHighlight = hoveredAtomIdx >= 0 && (!hasPerPanelMols || idx === hoveredTileIdx);
+    if (shouldHighlight && opts.show_molecule && pMol && pMol.atoms && pMol.atoms[hoveredAtomIdx]) {
+      const ha = pMol.atoms[hoveredAtomIdx];
       camera.aspect = tile.w / Math.max(1, tile.h);
       camera.updateProjectionMatrix();
       proj.set(ha.x - center.x, ha.y - center.y, ha.z - center.z).project(camera);
@@ -858,6 +880,9 @@ function drawOverlay(ctx, W, H, scale, tiles) {
     }
 
     // Atom labels projected per tile
+    const visibleAtoms = (opts.show_labels && opts.show_molecule && pMol && pMol.atoms)
+      ? pMol.atoms.filter(a => a.el !== 'H' || opts.show_hydrogens)
+      : [];
     if (visibleAtoms.length > 0) {
       camera.aspect = tile.w / Math.max(1, tile.h);
       camera.updateProjectionMatrix();
@@ -1012,6 +1037,7 @@ function positionTooltip(mx, my) {
 
 function hideTooltip() {
   hoveredAtomIdx = -1;
+  hoveredTileIdx = -1;
   hoverTip.style.display = 'none';
   glCanvas.style.cursor = 'grab';
 }
@@ -1064,22 +1090,28 @@ glCanvas.addEventListener('pointermove', (e) => {
   }
 
   // 2. Raycast against visible chemical atoms in whichever tile the cursor is inside
-  if (!opts.show_molecule || pickAtoms.length === 0) {
+  if (!opts.show_molecule) {
     hideTooltip();
     return;
   }
 
   let tile = null;
-  for (const t of curTiles) {
+  let tileIdx = -1;
+  for (let i = 0; i < curTiles.length; i++) {
+    const t = curTiles[i];
     if (mx >= t.x && mx <= t.x + t.w && my >= t.y && my <= t.y + t.h) {
       tile = t;
+      tileIdx = i;
       break;
     }
   }
-  if (!tile) {
+  if (!tile || tileIdx < 0 || !panelScenes[tileIdx] || panelScenes[tileIdx].pickList.length === 0) {
     hideTooltip();
     return;
   }
+
+  const tilePick = panelScenes[tileIdx].pickList;
+  const tileBondSumm = panelScenes[tileIdx].bondSumm;
 
   pointerNdc.set(
     ((mx - tile.x) / tile.w) * 2 - 1,
@@ -1094,7 +1126,7 @@ glCanvas.addEventListener('pointermove', (e) => {
   const ro = raycaster.ray.origin;
   const rd = raycaster.ray.direction;
 
-  for (const pa of pickAtoms) {
+  for (const pa of tilePick) {
     atomWorldPos.set(pa.atom.x - center.x, pa.atom.y - center.y, pa.atom.z - center.z);
     const d = raySphereDist(ro, rd, atomWorldPos, pa.pickR);
     if (d !== null && d < bestDist) {
@@ -1109,6 +1141,7 @@ glCanvas.addEventListener('pointermove', (e) => {
   }
 
   hoveredAtomIdx = bestAtom.idx;
+  hoveredTileIdx = tileIdx;
   glCanvas.style.cursor = 'pointer';
   const a = bestAtom.atom;
   const col = CPK_COLORS[a.el] || '#94a3b8';
@@ -1118,7 +1151,7 @@ glCanvas.addEventListener('pointermove', (e) => {
   const chargeRow = a.charge
     ? `<div class="tip-row"><span class="tip-lbl">Formal charge</span><span class="tip-val">${a.charge > 0 ? '+' + a.charge : a.charge}</span></div>`
     : '';
-  const bondTxt = atomBondSummary[bestAtom.idx] || '';
+  const bondTxt = tileBondSumm[bestAtom.idx] || '';
 
   hoverTip.innerHTML =
     `<div class="tip-head">` +

@@ -308,6 +308,79 @@ class PredictionsCatalog:
                 }
         return badges
 
+    @property
+    def available_classes(self) -> list[str]:
+        return sorted(set(self.true_classes.values()))
+
+    def get_class_summary(
+        self,
+        class_name: str,
+        objective: str = "val_acc",
+    ) -> dict:
+        """Compute per-run accuracy, mean rank, top confusions, and per-sample accuracy for one class."""
+        class_sids = [sid for sid in self.sample_ids if self.true_classes.get(sid) == class_name]
+        obj_runs = self.runs_for(objective=objective)
+        per_run_rows = []
+        confusion_counts: dict[str, int] = {}
+        total_errors = 0
+        sample_correct_sum: dict[str, int] = {sid: 0 for sid in class_sids}
+        sample_run_cnt: dict[str, int] = {sid: 0 for sid in class_sids}
+
+        for r in obj_runs:
+            rmap = self.records[r.run_id]
+            n_tot = 0
+            n_ok = 0
+            ranks: list[int] = []
+            certs: list[float] = []
+            for sid in class_sids:
+                rec = rmap.get(sid)
+                if rec is None:
+                    continue
+                pred_cls, cert, rank, ok = rec
+                n_tot += 1
+                sample_run_cnt[sid] += 1
+                ranks.append(rank)
+                certs.append(cert)
+                if ok:
+                    n_ok += 1
+                    sample_correct_sum[sid] += 1
+                else:
+                    total_errors += 1
+                    confusion_counts[pred_cls] = confusion_counts.get(pred_cls, 0) + 1
+            if n_tot:
+                per_run_rows.append(
+                    {
+                        "Model": r.model,
+                        "Dataset": r.dataset,
+                        "Accuracy (%)": round(100.0 * n_ok / n_tot, 1),
+                        "Correct / Total": f"{n_ok} / {n_tot}",
+                        "Mean True Rank": round(float(np.mean(ranks)), 2),
+                        "Mean Certainty (%)": round(100.0 * float(np.mean(certs)), 1),
+                    }
+                )
+
+        top_confusions = [
+            {
+                "Confused As": cls,
+                "Error Count": cnt,
+                "Share of Errors (%)": round(100.0 * cnt / max(total_errors, 1), 1),
+            }
+            for cls, cnt in sorted(confusion_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+        ]
+
+        sample_acc = {
+            sid: (sample_correct_sum[sid] / sample_run_cnt[sid] if sample_run_cnt[sid] else 0.0)
+            for sid in class_sids
+        }
+        return {
+            "class_name": class_name,
+            "sample_ids": class_sids,
+            "per_run_df": pd.DataFrame(per_run_rows),
+            "top_confusions_df": pd.DataFrame(top_confusions),
+            "sample_accuracy": sample_acc,
+            "total_errors": total_errors,
+        }
+
 
 def load_predictions_catalog(
     predictions_dir: Path = DEFAULT_PREDICTIONS_DIR,
