@@ -79,7 +79,7 @@
 {
   "imports": {
     "three": "data:text/javascript;base64,__THREE_B64__",
-    "three/addons/controls/OrbitControls.js": "data:text/javascript;base64,__ORBIT_B64__",
+    "three/addons/controls/TrackballControls.js": "data:text/javascript;base64,__TRACKBALL_B64__",
     "three/addons/objects/MarchingCubes.js": "data:text/javascript;base64,__MC_B64__"
   }
 }
@@ -103,7 +103,7 @@
 
 <script type="module">
 import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TrackballControls } from 'three/addons/controls/TrackballControls.js';
 import { MarchingCubes } from 'three/addons/objects/MarchingCubes.js';
 
 const PAYLOAD = __PAYLOAD__;
@@ -708,14 +708,18 @@ const renderer = new THREE.WebGLRenderer({
 renderer.setClearColor(isDark ? 0x0f172a : 0xffffff, 1);
 
 const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 1000);
-const controls = new OrbitControls(camera, glCanvas);
-controls.enableDamping = true;
-controls.dampingFactor = 0.08;
-controls.rotateSpeed = 0.85;
-controls.zoomSpeed = 1.0;
+const controls = new TrackballControls(camera, glCanvas);
+controls.rotateSpeed = 3.2;
+controls.zoomSpeed = 1.1;
+controls.panSpeed = 0.8;
+controls.staticMoving = false;
+controls.dynamicDampingFactor = 0.14;
+controls.minDistance = 1.5;
+controls.maxDistance = sceneRadius * 12;
 
 function setCameraView(dirVec) {
   const dist = sceneRadius * 2.55;
+  controls._lastAngle = 0;
   controls.target.set(0, 0, 0);
   camera.position.copy(dirVec).normalize().multiplyScalar(dist);
   camera.up.set(0, 1, 0);
@@ -1004,6 +1008,7 @@ function resize() {
   ovCanvas.height = Math.round(curH * dpr);
   ovCanvas.style.width = curW + 'px';
   ovCanvas.style.height = curH + 'px';
+  controls.handleResize();
   curTiles = computeTiles(curW, curH);
   renderAll(curW, curH, dpr, ovCtx);
 }

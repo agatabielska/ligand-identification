@@ -21,14 +21,14 @@ TEMPLATE_PATH = VIZ_DIR / "viewer_template.html"
 
 @lru_cache(maxsize=1)
 def _baked_template() -> str:
-    """Inject vendored Three.js / OrbitControls / MarchingCubes modules once in memory."""
+    """Inject vendored Three.js / TrackballControls / MarchingCubes modules once in memory."""
     tpl = TEMPLATE_PATH.read_text(encoding="utf-8")
     three_b64 = base64.b64encode((VENDOR_DIR / "three.module.min.js").read_bytes()).decode("ascii")
-    orbit_b64 = base64.b64encode((VENDOR_DIR / "OrbitControls.js").read_bytes()).decode("ascii")
+    trackball_b64 = base64.b64encode((VENDOR_DIR / "TrackballControls.js").read_bytes()).decode("ascii")
     mc_b64 = base64.b64encode((VENDOR_DIR / "MarchingCubes.js").read_bytes()).decode("ascii")
     return (
         tpl.replace("__THREE_B64__", three_b64)
-        .replace("__ORBIT_B64__", orbit_b64)
+        .replace("__TRACKBALL_B64__", trackball_b64)
         .replace("__MC_B64__", mc_b64)
     )
 
