@@ -31,6 +31,11 @@ pages = [
         default=True,
     ),
     st.Page(
+        str(VIZ_DIR / "class_explorer.py"),
+        title="Class Explorer",
+        icon="🔬",
+    ),
+    st.Page(
         str(VIZ_DIR / "blob_visualization.py"),
         title="Transform Stack Playground",
         icon="⚙️",
