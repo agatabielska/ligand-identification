@@ -14,8 +14,10 @@ import numpy as np
 from src.visualizations.chemistry import (
     align_ligand_to_density,
     apply_rigid_transform_to_cloud,
+    fetch_ccd_ideal_structure,
     fetch_ligand_structure,
     get_element_info,
+    orient_structure_to_cloud,
     parse_ligand_from_cif,
     parse_mmcif_categories,
     resolve_mismatched_cloud_alignment,
@@ -253,6 +255,35 @@ class TestDataAndPredictions(unittest.TestCase):
         dists, _ = cKDTree(th_aligned.coords_xyz).query(heavy_pts)
         self.assertGreaterEqual(float((dists <= 1.0).mean()), 0.90)
 
+    def test_ccd_pca_fitting_and_class_summary(self) -> None:
+        preds = load_predictions_catalog()
+        summary = preds.get_class_summary("ATP", objective="val_acc")
+        self.assertGreater(len(summary["sample_ids"]), 10)
+        self.assertFalse(summary["per_run_df"].empty)
+        self.assertFalse(summary["top_confusions_df"].empty)
+
+        ccd_atp = fetch_ccd_ideal_structure("ATP")
+        ccd_adp = fetch_ccd_ideal_structure("ADP")
+        raw_pts = np.array([[a.x, a.y, a.z] for a in ccd_atp.atoms if a.element != "H"], dtype=np.float32)
+        al_adp = orient_structure_to_cloud(ccd_adp, raw_pts, np.ones(len(raw_pts), dtype=np.float32), auto_rotate=True)
+        # Exact 1:1 Ångström scale preserved (no rescaling of inter-atomic distances)
+        orig_adp = np.array([[a.x, a.y, a.z] for a in ccd_adp.atoms], dtype=np.float64)
+        d_orig = float(np.linalg.norm(orig_adp[0] - orig_adp[-1]))
+        d_new = float(np.linalg.norm(al_adp.coords_xyz[0].astype(np.float64) - al_adp.coords_xyz[-1].astype(np.float64)))
+        self.assertAlmostEqual(d_orig, d_new, places=3)
+
+        html = build_viewer_html(
+            aligned=al_adp,
+            clouds=[None, None],
+            shape_xyz=(40, 40, 40),
+            options={"cloud_mode": "points", "chem_rep": "ball_and_stick", "theme": "light", "layout": "strip", "show_molecule": True},
+            panel_molecules=[al_adp, al_adp],
+            panel_titles=["True: ATP", "Predicted: ADP"],
+            panel_subtitles=["sub1", "sub2"],
+        )
+        self.assertIn("Predicted: ADP", html)
+        self.assertNotIn("__PAYLOAD__", html)
+
 
 class TestStreamlitAppEndToEnd(unittest.TestCase):
     def test_ligand_cloud_viewer_apptest(self) -> None:
@@ -261,11 +292,27 @@ class TestStreamlitAppEndToEnd(unittest.TestCase):
         at = AppTest.from_file("src/visualizations/ligand_cloud_viewer.py", default_timeout=30)
         at.run()
         self.assertEqual(len(at.exception), 0, f"Exceptions: {at.exception}")
-        # Presentation mode hides prediction dataframes (3 -> 1)
-        n_df_normal = len(at.dataframe)
+        # Presentation mode hides prediction buttons & detail table
+        pred_btns = [b for b in at.button if b.label.startswith(("❌", "✅"))]
+        self.assertGreater(len(pred_btns), 0)
+        # Clicking a prediction cell opens the True-vs-Predicted popout dialog cleanly
+        pred_btns[0].click().run()
+        self.assertEqual(len(at.exception), 0, f"Popout exceptions: {at.exception}")
+        # Presentation mode cleanly hides prediction widgets
         at.toggle[0].set_value(True).run()
         self.assertEqual(len(at.exception), 0)
-        self.assertLess(len(at.dataframe), n_df_normal)
+        self.assertEqual(len([b for b in at.button if b.label.startswith(("❌", "✅"))]), 0)
+
+    def test_class_explorer_apptest(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        at = AppTest.from_file("src/visualizations/class_explorer.py", default_timeout=45)
+        at.run()
+        self.assertEqual(len(at.exception), 0, f"Class Explorer exceptions: {at.exception}")
+        cmp_btns = [b for b in at.button if b.label.startswith("Compare")]
+        self.assertGreater(len(cmp_btns), 0)
+        cmp_btns[0].click().run()
+        self.assertEqual(len(at.exception), 0, f"Confusion dialog exceptions: {at.exception}")
 
 
 if __name__ == "__main__":
