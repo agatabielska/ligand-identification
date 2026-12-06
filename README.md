@@ -139,8 +139,26 @@ and mean true-class rank alongside class performance, confusions, and
 confidence. These metrics can favor different runs; lower mean rank is better.
 Use repeated `--csv <filename>` options to select inputs.
 
-## Visualization
+## Visualization & Explainability (XAI)
+
+Launch the multi-page Streamlit visualization & XAI suite (see [src/visualizations/README.md](src/visualizations/README.md) for SSH tunneling and full UI details):
 
 ```bash
-uv run streamlit run src/visualizations/blob_visualization.py
+uv run streamlit run src/visualizations/app.py
+```
+
+Precompute signed 3D point-cloud perturbation XAI maps (**3D RISE / OccAM**, **Spherical Occlusion**, **PointLIME / SMILE**, **PointKernelSHAP**) and Insertion/Deletion faithfulness diagnostics into memory-mapped `float16` stores under `xai_maps/`:
+
+```bash
+# Curated verification sample (20 ligands across ready models in final_models_original_pipeline/ & minkloc/)
+uv run -m src.scripts.compute_xai --sample-set curated --n-samples 20 --objective val_acc --preset fast --resume
+
+# Full 13,172-ligand test set precomputation once min_val_loss checkpoints are in place
+uv run -m src.scripts.compute_xai --sample-set all --objective min_val_loss --preset standard --resume
+```
+
+Run automated tests for both the XAI engine and visualization suite:
+
+```bash
+uv run python -m unittest src/xai/test_xai.py src/visualizations/test_visualizations.py -v
 ```

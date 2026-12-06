@@ -3,8 +3,9 @@
 Interactive 3D molecular and cryo-EM point-cloud visualization suite for inspecting **real experimental ligand chemical structures** alongside all **five point-cloud datasets** (and comparing model classification performance from `checkpoint_predictions/`).
 
 Runs in your laptop's browser over SSH using a single multi-page Streamlit app:
-- **🧬 Ligand & 5-Cloud Viewer** (`ligand_cloud_viewer.py`) — real PDB chemical structure + synchronized 5-view / single-view point clouds + clickable model prediction matrix with True-vs-Predicted popout + Presentation Mode
-- **🔬 Class Explorer** (`class_explorer.py`) — canonical 2D/3D chemistry of any ligand class, Kabsch-aligned multi-instance 3D gallery of real cryo-EM blobs, and per-class accuracy/confusion explorer
+- **🧬 Ligand & 5-Cloud Viewer** (`ligand_cloud_viewer.py`) — real PDB chemical structure + synchronized 5-view / single-view point clouds + optional **signed diverging XAI overlay** + clickable `min_val_loss` model prediction matrix with True-vs-Predicted popout + Presentation Mode
+- **🔬 Class Explorer** (`class_explorer.py`) — canonical 2D/3D chemistry of any ligand class, Kabsch-aligned multi-instance 3D gallery of real cryo-EM blobs, and per-class `min_val_loss` accuracy/confusion explorer
+- **🧠 XAI Explorer** (`xai_explorer.py`) — synchronized multi-panel 3D signed diverging XAI heatmaps (comparing 4 perturbation methods, multiple model architectures, TU/TP/UP datasets, or Predicted vs. True attributions on misclassified ligands), Deletion/Insertion logit-margin curves, diagnostic flags, and dataset-wide faithfulness benchmarks
 - **⚙️ Transform Stack Playground** (`blob_visualization.py`) — existing interactive transform-stack experimenter
 
 ---
@@ -84,16 +85,37 @@ On first launch, the app scans all five folders (~2 s) and saves a local cache t
   - `Smoothed Isosurface` — ChimeraX-style nested Gaussian density shells (Marching Cubes)
 - **Camera controls & High-Res PNG Export:** Use the top-right toolbar (`Iso`, `+X`, `+Y`, `+Z`, `Reset`, `PNG (HD)`) to snap views or download a publication-resolution PNG (single view or full 5-panel synchronized grid) on light or dark background.
 
-### Search, Model Comparison (CSVs) & Presentation Mode
-- **Search & Browse:** Filter across the **Evaluated Test Set (13,172 ligands)** or **All Ligands (66,557)** by filename/PDB substring, ligand 3-letter code, mapped class, or folder split, with `◀ Prev`, `🎲 Rand`, and `Next ▶` navigation.
-- **Model & Dataset Disagreement Filters:** Loads all 24 CSVs from `checkpoint_predictions/` (`MinkLoc`, `radialCNN`, `spectral-2k/4k/10k/25k` × `TU / TP / UP` × `val_acc / min_val_loss`) so you can immediately find:
+### Search, Model Comparison (`min_val_loss` CSVs) & Presentation Mode
+- **Search & Browse:** Filter across the **Evaluated Test Set (13,172 ligands)** or **All Ligands (66,557)** by filename/PDB substring, ligand 3-letter code, mapped class, folder split, or **Only ligands with XAI maps**, with `◀ Prev`, `🎲 Rand`, and `Next ▶` navigation.
+- **Model & Dataset Disagreement Filters (`min_val_loss`):** Loads all 12 validation-loss minimized CSVs from `checkpoint_predictions/*-min_val_loss.csv` (`MinkLoc`, `radialCNN`, `spectral-2k/4k/10k/25k` × `TU / TP / UP`) so you can immediately find:
   - Ligands where the same model succeeded on one dataset (e.g. `UP`) and failed on another (`TU`/`TP`)
   - Ligands where different model architectures disagreed on the same dataset
   - Custom comparisons: **Correct on Model/Dataset A ✓ AND Wrong on Model/Dataset B ✗**
   - Hardest ligands where all models failed
-- **Clickable Prediction Matrix → True vs. Predicted 3D Popout:** Click any cell in the `Model × Dataset (TU / TP / UP)` grid to open a synchronized popout comparing the **true ligand** against the **predicted class** (from RCSB CCD ideal 3D geometry or a real dataset exemplar, plus optional extra classes) at **exact 1:1 physical Ångström scale** inside the **exact same point cloud** with synced zoom/rotation, side-by-side 2D diagrams, and size/weight comparison. *(Note: `Certainty` is always the softmax probability for the `#1 predicted class`, and `#Rank` is the rank of the `true class`.)*
-- **🔬 Class Explorer Page:** Inspect any of the 91 evaluated classes (or all 1,079 PDB codes): view its canonical 2D & 3D structure, browse 2–5 real cryo-EM instances Kabsch-aligned to the same orientation & scale, inspect per-model × per-dataset accuracy and top confused classes, and compare any class against its top confusions side-by-side in 3D.
+- **Clickable Prediction Matrix → True vs. Predicted 3D Popout:** Click any cell in the `Model × Dataset (TU / TP / UP)` grid to open a synchronized popout comparing the **true ligand** against the **predicted class** (from RCSB CCD ideal 3D geometry or a real dataset exemplar, plus optional extra classes and an optional **XAI heatmap overlay** toggle) at **exact 1:1 physical Ångström scale** inside the **exact same point cloud** with synced zoom/rotation, side-by-side 2D diagrams, and size/weight comparison. *(Note: `Certainty` is always the softmax probability for the `#1 predicted class`, and `#Rank` is the rank of the `true class`.)*
+- **🔬 Class Explorer Page:** Inspect any of the 91 evaluated classes (or all 1,079 PDB codes): view its canonical 2D & 3D structure, browse 2–5 real cryo-EM instances Kabsch-aligned to the same orientation & scale, inspect per-model × per-dataset `min_val_loss` accuracy and top confused classes, and compare any class against its top confusions side-by-side in 3D.
 - **Presentation Mode:** Toggle **Presentation Mode** at the top of the sidebar to completely hide all prediction CSV filters, tile badges, and performance tables for clean slides and presentations.
+
+### 3D Point-Cloud Explainability (XAI) & Faithfulness Diagnostics
+- **Four Model-Agnostic Perturbation Methods** computed on raw **logit margins** ($z_c - \max_{j \neq c} z_j$, avoiding softmax saturation) for the predicted class on every ligand and additionally the true class whenever misclassified:
+  1. **3D RISE / OccAM** — randomly rotated & shifted multi-scale 3D voxel-grid masking with centered signed marginal attributions
+  2. **Spherical Occlusion / Point Dropping** — dual-radius FPS local spherical masking with Gaussian overlap aggregation
+  3. **PointLIME / SMILE** — deterministic FPS + Lloyd 3D superpoints + locally weighted Ridge surrogate (with recorded $R^2$)
+  4. **PointKernelSHAP** — antithetic Shapley-kernel WLS over 3D superpoints with exact efficiency constraint ($\sum_k \phi_k = m_{\text{full}} - m_{\emptyset}$)
+- **Faithfulness & Diagnostics:** 21-step Insertion & Deletion logit-margin curves + AUCs, adaptive keep-ratio for small clouds (`< 500` pts), and diagnostic flags (`Small cloud`, `Flat attribution`, `Default-prediction`).
+- **Unified Local + Docker Inference:** Runs local PyTorch checkpoints (`final_models_original_pipeline/` for `e3nn` & `radialCNN`) and Dockerized `MinkLoc3D` (`ligands-minkowski_gpu-1` via a persistent Python 3.7 batch-invariant HTTP worker `minkloc/scripts/xai_inference_worker.py` on `127.0.0.1:18900`).
+- **Consolidated `float16` Memmap Storage (`xai_maps/`):** Stored as ragged CSR `attributions.f16`, `offsets.i64`, `curves.f16`, `manifest.json`, and `metrics.csv` per `<model>_<dataset>` (override directory with `LIGAND_VIZ_XAI_DIR`).
+- **Inline Overlay & Dedicated `🧠 XAI Explorer`:**
+  - In **Ligand & 5-Cloud Viewer**, switch **Color sparse clouds (TU/TP/UP) by → XAI Attribution (Signed)** for Blue (`−` opposing) / Neutral (`0`) / Red (`+` supporting) heatmaps with importance-weighted opacity, signed colorbar, and faithfulness metrics.
+  - In **🧠 XAI Explorer**, compare **4 Methods**, **Models**, **Datasets (TU/TP/UP)**, or **Predicted vs. True** side-by-side in synchronized 3D, inspect overlaid Deletion/Insertion curves, and view the aggregate **Faithfulness Benchmark Summary** tab.
+- **Precomputation CLI (`src/scripts/compute_xai.py`):**
+  ```bash
+  # Stratified verification sample (resumable)
+  uv run -m src.scripts.compute_xai --sample-set curated --n-samples 20 --objective val_acc --preset fast --resume
+
+  # Full 13,172-ligand test set once min_val_loss checkpoints are placed in final_models_original_pipeline/
+  uv run -m src.scripts.compute_xai --sample-set all --objective min_val_loss --preset standard --resume
+  ```
 
 ### 2D Structure Card & Desktop PyMOL / ChimeraX Export
 - Expand **🧪 2D Chemical Structure, Ligand Metadata & PyMOL/ChimeraX Export** below the 3D viewport to view the 2D PDBeChem diagram, formula, molecular weight, voxel dimensions, point counts across all 5 clouds, and download a **PyMOL / ChimeraX `.zip` bundle** containing:
@@ -116,6 +138,6 @@ On first launch, the app scans all five folders (~2 s) and saves a local cache t
   ```
 - **Run automated tests:**
   ```bash
-  uv run python -m unittest src/visualizations/test_visualizations.py -v
+  uv run python -m unittest src/xai/test_xai.py src/visualizations/test_visualizations.py -v
   uv run python -m src.visualizations.blob_kind
   ```
