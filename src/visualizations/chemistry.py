@@ -53,6 +53,70 @@ COVALENT_RADII: dict[str, float] = {
     "K": 2.03,
 }
 
+# IUPAC standard atomic weights (Da / u / g·mol⁻¹) & full English element names for hover tooltips
+ELEMENT_INFO: dict[str, tuple[str, int, float]] = {
+    "H": ("Hydrogen", 1, 1.008),
+    "D": ("Deuterium", 1, 2.014),
+    "HE": ("Helium", 2, 4.0026),
+    "LI": ("Lithium", 3, 6.94),
+    "BE": ("Beryllium", 4, 9.0122),
+    "B": ("Boron", 5, 10.81),
+    "C": ("Carbon", 6, 12.011),
+    "N": ("Nitrogen", 7, 14.007),
+    "O": ("Oxygen", 8, 15.999),
+    "F": ("Fluorine", 9, 18.998),
+    "NA": ("Sodium", 11, 22.990),
+    "MG": ("Magnesium", 12, 24.305),
+    "AL": ("Aluminum", 13, 26.982),
+    "SI": ("Silicon", 14, 28.085),
+    "P": ("Phosphorus", 15, 30.974),
+    "S": ("Sulfur", 16, 32.06),
+    "CL": ("Chlorine", 17, 35.45),
+    "K": ("Potassium", 19, 39.098),
+    "CA": ("Calcium", 20, 40.078),
+    "TI": ("Titanium", 22, 47.867),
+    "V": ("Vanadium", 23, 50.942),
+    "CR": ("Chromium", 24, 51.996),
+    "MN": ("Manganese", 25, 54.938),
+    "FE": ("Iron", 26, 55.845),
+    "CO": ("Cobalt", 27, 58.933),
+    "NI": ("Nickel", 28, 58.693),
+    "CU": ("Copper", 29, 63.546),
+    "ZN": ("Zinc", 30, 65.38),
+    "GA": ("Gallium", 31, 69.723),
+    "AS": ("Arsenic", 33, 74.922),
+    "SE": ("Selenium", 34, 78.971),
+    "BR": ("Bromine", 35, 79.904),
+    "RB": ("Rubidium", 37, 85.468),
+    "SR": ("Strontium", 38, 87.62),
+    "MO": ("Molybdenum", 42, 95.95),
+    "RU": ("Ruthenium", 44, 101.07),
+    "RH": ("Rhodium", 45, 102.91),
+    "PD": ("Palladium", 46, 106.42),
+    "AG": ("Silver", 47, 107.87),
+    "CD": ("Cadmium", 48, 112.41),
+    "SN": ("Tin", 50, 118.71),
+    "I": ("Iodine", 53, 126.90),
+    "CS": ("Cesium", 55, 132.91),
+    "BA": ("Barium", 56, 137.33),
+    "W": ("Tungsten", 74, 183.84),
+    "OS": ("Osmium", 76, 190.23),
+    "IR": ("Iridium", 77, 192.22),
+    "PT": ("Platinum", 78, 195.08),
+    "AU": ("Gold", 79, 196.97),
+    "HG": ("Mercury", 80, 200.59),
+    "PB": ("Lead", 82, 207.2),
+    "U": ("Uranium", 92, 238.03),
+}
+
+
+def get_element_info(symbol: str) -> tuple[str, int | None, float | None]:
+    """Return ``(full_name, atomic_number, atomic_weight_da)`` for an element symbol."""
+    sym = symbol.strip().upper()
+    if sym in ELEMENT_INFO:
+        return ELEMENT_INFO[sym]
+    return (sym.title(), None, None)
+
 
 @dataclass(frozen=True)
 class AtomRecord:
@@ -703,6 +767,22 @@ def align_ligand_to_density(
 def structure_to_viewer_payload(aligned: AlignedLigand) -> dict[str, Any]:
     """Serialize aligned chemical structure into a compact JSON payload for Three.js."""
     s = aligned.structure
+    atoms_payload = []
+    for a, c in zip(s.atoms, aligned.coords_xyz):
+        el_name, z_num, weight_da = get_element_info(a.element)
+        atoms_payload.append(
+            {
+                "id": a.atom_id,
+                "el": a.element,
+                "name": el_name,
+                "z_num": z_num,
+                "weight": weight_da,
+                "charge": a.formal_charge,
+                "x": round(float(c[0]), 4),
+                "y": round(float(c[1]), 4),
+                "z": round(float(c[2]), 4),
+            }
+        )
     return {
         "sample_id": s.sample_id,
         "comp_id": s.comp_id,
@@ -710,16 +790,7 @@ def structure_to_viewer_payload(aligned: AlignedLigand) -> dict[str, Any]:
         "bonds_source": s.bonds_source,
         "alignment_method": aligned.alignment_method,
         "heavy_in_density_frac": round(aligned.heavy_in_density_frac, 4),
-        "atoms": [
-            {
-                "id": a.atom_id,
-                "el": a.element,
-                "x": round(float(c[0]), 4),
-                "y": round(float(c[1]), 4),
-                "z": round(float(c[2]), 4),
-            }
-            for a, c in zip(s.atoms, aligned.coords_xyz)
-        ],
+        "atoms": atoms_payload,
         "bonds": [
             {
                 "a": b.atom1_idx,

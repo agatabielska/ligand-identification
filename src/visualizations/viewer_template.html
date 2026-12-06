@@ -34,10 +34,46 @@
   body.theme-dark #toolbar button:hover { background: rgba(51,65,85,0.95); }
   #hint {
     position: absolute; bottom: 8px; left: 10px; z-index: 10;
-    font-size: 11px; opacity: 0.7; pointer-events: none;
+    font-size: 11px; opacity: 0.72; pointer-events: none;
   }
   body.theme-light #hint { color: #334155; }
   body.theme-dark #hint { color: #cbd5e1; }
+  #hover-tip {
+    position: absolute; z-index: 20; pointer-events: none; display: none;
+    min-width: 190px; max-width: 280px; padding: 8px 10px; border-radius: 8px;
+    font-size: 12px; line-height: 1.45;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.22);
+    backdrop-filter: blur(8px);
+  }
+  body.theme-light #hover-tip {
+    background: rgba(255, 255, 255, 0.96); color: #0f172a;
+    border: 1px solid rgba(148, 163, 184, 0.55);
+  }
+  body.theme-dark #hover-tip {
+    background: rgba(15, 23, 42, 0.95); color: #f8fafc;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+  }
+  #hover-tip .tip-head {
+    display: flex; align-items: center; gap: 7px; font-weight: 700; font-size: 13px;
+    margin-bottom: 4px;
+  }
+  #hover-tip .tip-dot {
+    width: 11px; height: 11px; border-radius: 50%; flex-shrink: 0;
+    border: 1px solid rgba(0, 0, 0, 0.25);
+  }
+  #hover-tip .tip-id {
+    margin-left: auto; font-size: 11px; font-weight: 600; opacity: 0.72;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  #hover-tip .tip-row {
+    display: flex; justify-content: space-between; gap: 10px; font-size: 11.5px;
+  }
+  #hover-tip .tip-lbl { opacity: 0.72; }
+  #hover-tip .tip-val { font-weight: 600; text-align: right; }
+  #hover-tip .tip-sub {
+    margin-top: 4px; padding-top: 4px; font-size: 11px; opacity: 0.85;
+    border-top: 1px solid rgba(148, 163, 184, 0.25);
+  }
 </style>
 <script type="importmap">
 {
@@ -61,7 +97,8 @@
     <button id="btn-reset" title="Reset camera">Reset</button>
     <button id="btn-png" title="Download high-resolution PNG">PNG (HD)</button>
   </div>
-  <div id="hint">Drag to rotate · Scroll to zoom · Right-drag to pan (all views synced)</div>
+  <div id="hint">Hover an atom for element &amp; weight · Drag to rotate · Scroll to zoom · Right-drag to pan (all views synced)</div>
+  <div id="hover-tip"></div>
 </div>
 
 <script type="module">
@@ -79,6 +116,7 @@ const wrap = document.getElementById('wrap');
 const glCanvas = document.getElementById('gl');
 const ovCanvas = document.getElementById('ov');
 const ovCtx = ovCanvas.getContext('2d');
+const hoverTip = document.getElementById('hover-tip');
 const HEIGHT = PAYLOAD.height || 680;
 wrap.style.height = HEIGHT + 'px';
 
@@ -184,6 +222,48 @@ if (mol && mol.atoms && mol.atoms.length > 0) {
 }
 
 // ---- Build real chemical structure Group (reusable builder per scene) ----
+// Precompute pickable atom list & bond descriptions for fast multi-viewport hover raycasting
+const pickAtoms = [];
+const atomBondSummary = [];
+if (mol && mol.atoms && mol.atoms.length > 0) {
+  const atoms = mol.atoms;
+  const bonds = mol.bonds || [];
+  const adjInfo = atoms.map(() => []);
+  const orderNames = { 1: 'single', 2: 'double', 3: 'triple' };
+  for (const b of bonds) {
+    const label = b.ar ? 'aromatic' : (orderNames[b.o] || 'single');
+    adjInfo[b.a].push({ idx: b.b, type: label });
+    adjInfo[b.b].push({ idx: b.a, type: label });
+  }
+  const rep = opts.chem_rep || 'ball_and_stick';
+  const showH = !!opts.show_hydrogens;
+  for (let i = 0; i < atoms.length; i++) {
+    const a = atoms[i];
+    const visNbrs = adjInfo[i].filter(n => atoms[n.idx].el !== 'H' || showH);
+    if (visNbrs.length === 0) {
+      atomBondSummary[i] = 'Unbonded atom / ion';
+    } else {
+      const parts = visNbrs.slice(0, 5).map(n => `${atoms[n.idx].id} (${n.type})`);
+      if (visNbrs.length > 5) parts.push(`+${visNbrs.length - 5} more`);
+      atomBondSummary[i] = parts.join(', ');
+    }
+    if (a.el === 'H' && !showH) continue;
+    const vdw = VDW_RADII[a.el] || 1.70;
+    const isIso = visNbrs.length === 0;
+    let pickR;
+    if (rep === 'vdw') pickR = vdw * 0.85;
+    else if (rep === 'sticks') pickR = isIso ? Math.max(0.48, vdw * 0.36) : 0.36;
+    else if (rep === 'wireframe') pickR = 0.40;
+    else pickR = isIso ? Math.max(0.52, vdw * 0.38) : Math.max(0.32, Math.min(0.58, vdw * 0.28));
+    pickAtoms.push({
+      idx: i,
+      atom: a,
+      pickR,
+    });
+  }
+}
+let hoveredAtomIdx = -1;
+let badgeHitBoxes = []; // [{x, y, w, h, label, badge}]
 const sharedAtomGeo = new THREE.SphereGeometry(1, 24, 18);
 const sharedCylGeo = new THREE.CylinderGeometry(1, 1, 1, 14, 1, false);
 const sharedSphereCloudGeo = new THREE.IcosahedronGeometry(1, 1);
@@ -673,6 +753,7 @@ function drawOverlay(ctx, W, H, scale, tiles) {
   const visibleAtoms = (opts.show_labels && opts.show_molecule && mol && mol.atoms)
     ? mol.atoms.filter(a => a.el !== 'H' || opts.show_hydrogens)
     : [];
+  if (ctx === ovCtx) badgeHitBoxes = [];
 
   tiles.forEach((tile, idx) => {
     const p = panelScenes[idx].panel;
@@ -736,6 +817,44 @@ function drawOverlay(ctx, W, H, scale, tiles) {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(bText, bx + bw / 2, by + 10.5);
+      if (ctx === ovCtx) {
+        badgeHitBoxes.push({ x: bx, y: by, w: bw, h: 20, label: p.label, badge: p.badge });
+      }
+    }
+
+    // Highlight hovered atom across ALL synchronized tiles simultaneously!
+    if (hoveredAtomIdx >= 0 && opts.show_molecule && mol && mol.atoms && mol.atoms[hoveredAtomIdx]) {
+      const ha = mol.atoms[hoveredAtomIdx];
+      camera.aspect = tile.w / Math.max(1, tile.h);
+      camera.updateProjectionMatrix();
+      proj.set(ha.x - center.x, ha.y - center.y, ha.z - center.z).project(camera);
+      if (proj.z >= -1 && proj.z <= 1) {
+        const sx = tile.x + (proj.x * 0.5 + 0.5) * tile.w;
+        const sy = tile.y + (-proj.y * 0.5 + 0.5) * tile.h;
+        if (sx >= tile.x + 6 && sx <= tile.x + tile.w - 6 && sy >= tile.y + 6 && sy <= tile.y + tile.h - 6) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(sx, sy, 13, 0, Math.PI * 2);
+          ctx.strokeStyle = isDark ? '#38bdf8' : '#0284c7';
+          ctx.lineWidth = 2.5;
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(sx, sy, 16, 0, Math.PI * 2);
+          ctx.strokeStyle = isDark ? 'rgba(56,189,248,0.45)' : 'rgba(2,132,199,0.32)';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          ctx.font = '700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'bottom';
+          const tag = `${ha.el} (${ha.id})`;
+          ctx.lineWidth = 3.5;
+          ctx.strokeStyle = isDark ? 'rgba(15,23,42,0.92)' : 'rgba(255,255,255,0.95)';
+          ctx.strokeText(tag, sx, sy - 16);
+          ctx.fillStyle = isDark ? '#38bdf8' : '#0369a1';
+          ctx.fillText(tag, sx, sy - 16);
+          ctx.restore();
+        }
+      }
     }
 
     // Atom labels projected per tile
@@ -872,6 +991,148 @@ function animate() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   renderAll(curW, curH, dpr, ovCtx);
 }
+
+// ---- Interactive Atom & Prediction-Badge Hover Tooltips ----
+const raycaster = new THREE.Raycaster();
+const pointerNdc = new THREE.Vector2();
+const atomWorldPos = new THREE.Vector3();
+const tmpDiff = new THREE.Vector3();
+
+function positionTooltip(mx, my) {
+  hoverTip.style.display = 'block';
+  const tw = hoverTip.offsetWidth || 220;
+  const th = hoverTip.offsetHeight || 110;
+  let left = mx + 16;
+  let top = my + 14;
+  if (left + tw > curW - 10) left = Math.max(8, mx - tw - 16);
+  if (top + th > curH - 10) top = Math.max(8, my - th - 14);
+  hoverTip.style.left = left + 'px';
+  hoverTip.style.top = top + 'px';
+}
+
+function hideTooltip() {
+  hoveredAtomIdx = -1;
+  hoverTip.style.display = 'none';
+  glCanvas.style.cursor = 'grab';
+}
+
+function raySphereDist(rayOrigin, rayDir, sphereCenter, radius) {
+  tmpDiff.subVectors(sphereCenter, rayOrigin);
+  const tca = tmpDiff.dot(rayDir);
+  if (tca < 0) return null;
+  const d2 = tmpDiff.lengthSq() - tca * tca;
+  const r2 = radius * radius;
+  if (d2 > r2) return null;
+  const thc = Math.sqrt(r2 - d2);
+  const t0 = tca - thc;
+  return t0 >= 0 ? t0 : tca + thc;
+}
+
+glCanvas.addEventListener('pointerdown', () => {
+  hoverTip.style.display = 'none';
+  glCanvas.style.cursor = 'grabbing';
+});
+glCanvas.addEventListener('pointerup', () => {
+  glCanvas.style.cursor = hoveredAtomIdx >= 0 ? 'pointer' : 'grab';
+});
+glCanvas.addEventListener('pointerleave', hideTooltip);
+
+glCanvas.addEventListener('pointermove', (e) => {
+  if (e.buttons !== 0) {
+    hoverTip.style.display = 'none';
+    return;
+  }
+  const rect = glCanvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+
+  // 1. Check prediction badge hover first (when not in Presentation Mode)
+  for (const hb of badgeHitBoxes) {
+    if (mx >= hb.x && mx <= hb.x + hb.w && my >= hb.y && my <= hb.y + hb.h) {
+      hoveredAtomIdx = -1;
+      glCanvas.style.cursor = 'help';
+      const rowsHtml = (hb.badge.details || [])
+        .map(line => `<div style="font-size:11px;margin-top:2px;">${line}</div>`)
+        .join('');
+      hoverTip.innerHTML =
+        `<div class="tip-head">${hb.label} — Model Predictions</div>` +
+        `<div style="font-size:11px;opacity:0.78;margin-bottom:3px;">Models predicting the true ligand class (${hb.badge.text}):</div>` +
+        rowsHtml;
+      positionTooltip(mx, my);
+      return;
+    }
+  }
+
+  // 2. Raycast against visible chemical atoms in whichever tile the cursor is inside
+  if (!opts.show_molecule || pickAtoms.length === 0) {
+    hideTooltip();
+    return;
+  }
+
+  let tile = null;
+  for (const t of curTiles) {
+    if (mx >= t.x && mx <= t.x + t.w && my >= t.y && my <= t.y + t.h) {
+      tile = t;
+      break;
+    }
+  }
+  if (!tile) {
+    hideTooltip();
+    return;
+  }
+
+  pointerNdc.set(
+    ((mx - tile.x) / tile.w) * 2 - 1,
+    -(((my - tile.y) / tile.h) * 2 - 1),
+  );
+  camera.aspect = tile.w / Math.max(1, tile.h);
+  camera.updateProjectionMatrix();
+  raycaster.setFromCamera(pointerNdc, camera);
+
+  let bestAtom = null;
+  let bestDist = Infinity;
+  const ro = raycaster.ray.origin;
+  const rd = raycaster.ray.direction;
+
+  for (const pa of pickAtoms) {
+    atomWorldPos.set(pa.atom.x - center.x, pa.atom.y - center.y, pa.atom.z - center.z);
+    const d = raySphereDist(ro, rd, atomWorldPos, pa.pickR);
+    if (d !== null && d < bestDist) {
+      bestDist = d;
+      bestAtom = pa;
+    }
+  }
+
+  if (!bestAtom) {
+    hideTooltip();
+    return;
+  }
+
+  hoveredAtomIdx = bestAtom.idx;
+  glCanvas.style.cursor = 'pointer';
+  const a = bestAtom.atom;
+  const col = CPK_COLORS[a.el] || '#94a3b8';
+  const elName = a.name || a.el;
+  const weightTxt = (a.weight != null) ? `${a.weight} Da (g/mol)` : 'n/a';
+  const zTxt = (a.z_num != null) ? `#${a.z_num}` : 'n/a';
+  const chargeRow = a.charge
+    ? `<div class="tip-row"><span class="tip-lbl">Formal charge</span><span class="tip-val">${a.charge > 0 ? '+' + a.charge : a.charge}</span></div>`
+    : '';
+  const bondTxt = atomBondSummary[bestAtom.idx] || '';
+
+  hoverTip.innerHTML =
+    `<div class="tip-head">` +
+      `<span class="tip-dot" style="background:${col};"></span>` +
+      `<span>${elName} (${a.el})</span>` +
+      `<span class="tip-id">${a.id}</span>` +
+    `</div>` +
+    `<div class="tip-row"><span class="tip-lbl">Atomic weight</span><span class="tip-val">${weightTxt}</span></div>` +
+    `<div class="tip-row"><span class="tip-lbl">Atomic number</span><span class="tip-val">${zTxt}</span></div>` +
+    chargeRow +
+    `<div class="tip-row"><span class="tip-lbl">Position</span><span class="tip-val">(${a.x.toFixed(2)}, ${a.y.toFixed(2)}, ${a.z.toFixed(2)}) Å</span></div>` +
+    `<div class="tip-sub"><b>Bonds:</b> ${bondTxt}</div>`;
+  positionTooltip(mx, my);
+});
 
 // ---- Toolbar Actions ----
 document.getElementById('btn-iso').onclick = () => setCameraView(new THREE.Vector3(1.1, 0.85, 1.25));
