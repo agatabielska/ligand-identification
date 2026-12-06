@@ -716,6 +716,8 @@ def render_page() -> None:
             "rcsb_modelserver_auth": "RCSB PDB (experimental)",
             "rcsb_modelserver_label": "RCSB PDB (experimental)",
             "rcsb_modelserver_auth_anycomp": "RCSB PDB (experimental)",
+            "rcsb_modelserver_chain_comp": "RCSB PDB (experimental, renumbered res)",
+            "rcsb_modelserver_label_chain_comp": "RCSB PDB (experimental, renumbered res)",
             "rcsb_ccd_ideal": "RCSB CCD (ideal fallback)",
         }.get(aligned.structure.source, aligned.structure.source)
         meta_html_bits.append(
@@ -926,76 +928,87 @@ def render_page() -> None:
             f"#### 📊 Model Performance Comparison (`{pred_objective}`) — True class: `{true_cls_val}`"
         )
         st.caption(
-            "**Click any prediction cell below** to open a synchronized 3D popout comparing the true ligand against the "
-            "predicted class at exact 1:1 Ångström scale inside that dataset's point cloud. "
+            "**Click any `TU` / `TP` / `UP` cell in the table** to open a synchronized 3D popout comparing the true ligand "
+            "against the predicted class at exact 1:1 Ångström scale inside that dataset's point cloud. "
             "Percentages show **model certainty for the #1 predicted class**; `#Rank` shows where the **true class** ranked. "
             "Toggle **Presentation Mode** in the sidebar to hide this section."
         )
 
-        # Interactive clickable Model x Dataset (TU / TP / UP) grid
         obj_runs = preds.runs_for(objective=pred_objective)
-        models_present = sorted(
-            {r.model for r in obj_runs if selected_id in preds.records[r.run_id]},
-            key=lambda m: ({"MinkLoc": 0, "radialCNN": 1, "spectral-2k": 2, "spectral-4k": 3, "spectral-10k": 4, "spectral-25k": 5}.get(m, 99), m),
-        )
-        ds_cols_order = ["TU", "TP", "UP"]
         run_lookup = {(r.model, r.dataset): r for r in obj_runs}
-
-        # Collect distinct wrong predictions for optional multi-class compare shortcut
         distinct_wrong: list[str] = []
         for r in obj_runs:
             rec = preds.records[r.run_id].get(selected_id)
             if rec and not rec[3] and rec[0] not in distinct_wrong and rec[0].lower() != "rare":
                 distinct_wrong.append(rec[0])
 
-        # Header row with hover explanations
-        hdr = st.columns([1.2, 1.0, 1.0, 1.0])
-        hdr[0].markdown(
-            _hover_span(
-                "<b>Model</b>",
-                "3D neural network architecture evaluated on the held-out test set (MinkLoc, radialCNN, or spectral networks with 2k–25k points).",
-            ),
-            unsafe_allow_html=True,
-        )
-        ds_tips = {
-            "TU": "Thresholded Uniform (2,000 pts): thresholded blob sampled on a uniform 3D grid. Format: ✓/✗ Predicted · Certainty% (for predicted class) · #TrueRank.",
-            "TP": "Thresholded Probabilistic (2,000 pts): thresholded blob sampled proportionally to density. Format: ✓/✗ Predicted · Certainty% (for predicted class) · #TrueRank.",
-            "UP": "Unthresholded Probabilistic (2,000 pts): full unthresholded blob sampled proportionally to density. Format: ✓/✗ Predicted · Certainty% (for predicted class) · #TrueRank.",
-        }
-        for col_i, ds in enumerate(ds_cols_order, start=1):
-            hdr[col_i].markdown(_hover_span(f"<b>{ds}</b>", ds_tips[ds]), unsafe_allow_html=True)
-
+        mat = preds.get_sample_matrix(selected_id, objective=pred_objective)
         clicked_cell: tuple[str, str, str, float, int] | None = None
-        for m_name in models_present:
-            row_cols = st.columns([1.2, 1.0, 1.0, 1.0])
-            row_cols[0].markdown(f"<div style='padding-top:6px;font-weight:600;'>{html_lib.escape(m_name)}</div>", unsafe_allow_html=True)
-            for col_i, ds in enumerate(ds_cols_order, start=1):
-                r_meta = run_lookup.get((m_name, ds))
-                rec = preds.records[r_meta.run_id].get(selected_id) if r_meta else None
-                if rec is None:
-                    row_cols[col_i].markdown("<div style='padding-top:6px;color:#94a3b8;text-align:center;'>—</div>", unsafe_allow_html=True)
-                else:
-                    pred_cls, cert, rank, ok = rec
-                    icon = "✅" if ok else "❌"
-                    btn_lbl = f"{icon} {pred_cls} · {cert*100:.0f}% (#{rank})"
-                    btn_help = (
-                        f"{m_name} on {ds}: predicted {pred_cls} with {cert*100:.1f}% certainty "
-                        f"(probability of {pred_cls}, the #1 predicted class). "
-                        f"True class {true_cls_val} ranked #{rank}. "
-                        f"Click to compare {true_cls_val} vs {pred_cls} inside this {ds} point cloud!"
-                    )
-                    if row_cols[col_i].button(
-                        btn_lbl,
-                        key=f"pred_btn_{selected_id}_{pred_objective}_{m_name}_{ds}",
-                        help=btn_help,
-                        width="stretch",
-                        disabled=(aligned is None),
-                    ):
-                        clicked_cell = (m_name, ds, pred_cls, cert, rank)
+        selected_cell_info: tuple[str, str, str, float, int] | None = None
+
+        if not mat.empty:
+            mat_display = mat.reset_index()
+            ds_cols = [c for c in mat_display.columns if c != "Model"]
+            event = st.dataframe(
+                mat_display.style.map(_style_pred_cell, subset=ds_cols),
+                hide_index=True,
+                width="stretch",
+                key=f"pred_matrix_{selected_id}_{pred_objective}",
+                on_select="rerun",
+                selection_mode="single-cell",
+                column_config={
+                    "Model": st.column_config.TextColumn(
+                        "Model",
+                        help="3D neural network architecture evaluated on the held-out test set (MinkLoc, radialCNN, or spectral networks with 2k–25k points).",
+                    ),
+                    "TU": st.column_config.TextColumn(
+                        "TU",
+                        help="Thresholded Uniform (2,000 pts): thresholded blob sampled on a uniform 3D grid. Format: ✓/✗ Predicted (Certainty% for predicted class, #TrueRank). Click cell to compare in 3D!",
+                    ),
+                    "TP": st.column_config.TextColumn(
+                        "TP",
+                        help="Thresholded Probabilistic (2,000 pts): thresholded blob sampled proportionally to density. Format: ✓/✗ Predicted (Certainty% for predicted class, #TrueRank). Click cell to compare in 3D!",
+                    ),
+                    "UP": st.column_config.TextColumn(
+                        "UP",
+                        help="Unthresholded Probabilistic (2,000 pts): full unthresholded blob sampled proportionally to density. Format: ✓/✗ Predicted (Certainty% for predicted class, #TrueRank). Click cell to compare in 3D!",
+                    ),
+                },
+            )
+
+            cells = event.selection.get("cells", []) if event and event.selection else []
+            if cells:
+                row_idx, col_name = cells[0]
+                if col_name in ("TU", "TP", "UP") and 0 <= row_idx < len(mat_display):
+                    m_name = str(mat_display.iloc[row_idx]["Model"])
+                    r_meta = run_lookup.get((m_name, col_name))
+                    rec = preds.records[r_meta.run_id].get(selected_id) if r_meta else None
+                    if rec is not None:
+                        pred_cls, cert, rank, _ = rec
+                        selected_cell_info = (m_name, col_name, pred_cls, cert, rank)
+                        cell_sig = (selected_id, pred_objective, row_idx, col_name)
+                        if st.session_state.get("_last_opened_pred_cell") != cell_sig:
+                            st.session_state["_last_opened_pred_cell"] = cell_sig
+                            clicked_cell = selected_cell_info
+            else:
+                st.session_state["_last_opened_pred_cell"] = None
+
+        # Action row below the table: reopen selected cell OR compare all distinct wrong predictions
+        act_cols = st.columns([1.2, 1.8])
+        if selected_cell_info is not None and aligned is not None:
+            sm, sds, spred, scert, srank = selected_cell_info
+            if act_cols[0].button(
+                f"🔍 Compare {sm} · {sds} ({spred})",
+                key=f"reopen_cell_{selected_id}_{sm}_{sds}",
+                help=f"Open the synchronized 3D popout comparing true {comp_id} vs predicted {spred} inside the {sds} point cloud.",
+                width="stretch",
+            ):
+                clicked_cell = selected_cell_info
 
         if distinct_wrong and aligned is not None:
-            if st.button(
-                f"🔍 Compare true `{comp_id}` against all distinct wrong predictions ({', '.join(distinct_wrong[:3])})",
+            target_col = act_cols[1] if selected_cell_info is not None else act_cols[0]
+            if target_col.button(
+                f"🔍 Compare true `{comp_id}` vs all distinct wrong predictions ({', '.join(distinct_wrong[:3])})",
                 key=f"compare_all_wrong_{selected_id}",
                 help="Opens a synchronized multi-panel popout comparing the true ligand side-by-side with all distinct misclassified structures in the same point cloud.",
             ):
