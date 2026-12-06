@@ -623,6 +623,7 @@ function buildCloudObject(panel) {
       uSize: { value: ptSize },
       uOpacity: { value: alpha },
       uDensAlpha: { value: densAlpha },
+      uNoiseVis: { value: Math.max(0.0, Math.min(1.0, opts.noise_visibility ?? 0.0)) },
       uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
     },
     vertexShader: `
@@ -645,14 +646,16 @@ function buildCloudObject(panel) {
       varying float vVal;
       uniform float uOpacity;
       uniform float uDensAlpha;
+      uniform float uNoiseVis;
       void main() {
         vec2 uv = gl_PointCoord - vec2(0.5);
         float r2 = dot(uv, uv);
         if (r2 > 0.25) discard;
         float soft = smoothstep(0.25, 0.14, r2);
-        float w = mix(1.0, pow(clamp(vVal, 0.015, 1.0), 1.45), uDensAlpha);
+        float curve = pow(clamp(vVal, 0.015, 1.0), 1.45);
+        float w = mix(1.0, mix(curve, 1.0, uNoiseVis), uDensAlpha);
         float a = uOpacity * w * soft;
-        if (a < 0.01) discard;
+        if (a < 0.004) discard;
         gl_FragColor = vec4(vColor, a);
       }
     `,

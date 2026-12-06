@@ -566,6 +566,15 @@ def render_page() -> None:
             value=True,
             help="Makes low-density background noise faint so the chemical structure remains clearly visible inside raw blobs.",
         )
+        noise_visibility = st.slider(
+            "Low-density noise alpha",
+            0.0,
+            1.0,
+            0.0,
+            0.05,
+            disabled=(not density_alpha or cloud_mode != "points"),
+            help="Boosts the visibility of faint outer noise voxels (0.0 = default clean core; increase toward 1.0 to reveal the full spatial extent of background noise).",
+        )
         floor_pct = st.slider(
             "Display floor (% of max density)",
             0.0,
@@ -775,6 +784,7 @@ def render_page() -> None:
         "colormap": colormap,
         "cloud_opacity": cloud_opacity,
         "density_alpha": density_alpha,
+        "noise_visibility": noise_visibility,
         "point_size": point_size,
         "sphere_radius": sphere_radius,
         "presentation_mode": presentation_mode,
