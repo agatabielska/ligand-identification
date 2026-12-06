@@ -3,7 +3,8 @@
 Interactive 3D molecular and cryo-EM point-cloud visualization suite for inspecting **real experimental ligand chemical structures** alongside all **five point-cloud datasets** (and comparing model classification performance from `checkpoint_predictions/`).
 
 Runs in your laptop's browser over SSH using a single multi-page Streamlit app:
-- **🧬 Ligand & 5-Cloud Viewer** (`ligand_cloud_viewer.py`) — real PDB chemical structure + synchronized 5-view / single-view point clouds + model prediction comparison & Presentation Mode
+- **🧬 Ligand & 5-Cloud Viewer** (`ligand_cloud_viewer.py`) — real PDB chemical structure + synchronized 5-view / single-view point clouds + clickable model prediction matrix with True-vs-Predicted popout + Presentation Mode
+- **🔬 Class Explorer** (`class_explorer.py`) — canonical 2D/3D chemistry of any ligand class, Kabsch-aligned multi-instance 3D gallery of real cryo-EM blobs, and per-class accuracy/confusion explorer
 - **⚙️ Transform Stack Playground** (`blob_visualization.py`) — existing interactive transform-stack experimenter
 
 ---
@@ -69,7 +70,7 @@ On first launch, the app scans all five folders (~2 s) and saves a local cache t
 ### Real Chemical Structure & Automatic Alignment
 - For every ligand `<PDB_ID>_<CHAIN>_<RESSEQ>_<COMP_ID>`, the app downloads the **real experimental 3D atomic coordinates (`_atom_site`) and exact covalent bond orders (`_chem_comp_bond`: single, double, triple, aromatic)** from RCSB PDB's ModelServer API (cached locally in `.cache/ligands/`).
 - If an entry is unavailable or obsolete, it automatically falls back to the RCSB Chemical Component Dictionary (CCD) ideal geometry.
-- **Zero manual alignment needed:** `.npz` voxel coordinates are converted from `(z, y, x)` to physical Ångström `(X, Y, Z)` at `0.2 Å/voxel`, centered on the ligand bounding box, and refined automatically via constrained 3D FFT cross-correlation (`±1.6 Å`) against `NoThresholdBlobs`.
+- **Zero manual alignment needed:** `.npz` voxel coordinates are converted from `(z, y, x)` to physical Ångström `(X, Y, Z)` at `0.2 Å/voxel`, centered on the ligand bounding box, and refined automatically via constrained 3D FFT cross-correlation (`±1.6 Å`) against `NoThresholdBlobs`. When thresholded files on disk suffer a PDB chain-case collision (e.g. `7X3U_z_601_ADP` storing chain `Z`), the app detects it automatically, warns you, and rigidly co-orients all 5 clouds via proper Kabsch rotation (`det(R)=+1`).
 - **Chemistry representations:** `Ball & Stick` (default), `Sticks (Licorice)`, `Space-filling (VdW)`, and `Wireframe`, with standard CPK element coloring, selectable carbon color, optional atom labels, and hydrogen toggle.
 - **Interactive Atom Hover (non-chemist friendly):** Hover over any atom in any panel to see its full element name, chemical symbol, atom ID, **atomic weight in Daltons (`Da` / `g/mol`)**, atomic number, bonded neighbors, and 3D Ångström coordinates — while highlighting that exact atom simultaneously across all 5 synchronized views.
 - **Hover Help Everywhere:** Every header statistic, metadata field, CPK element chip, point-cloud table column, model-prediction column (`TU`, `TP`, `UP`, `Certainty`, `True Rank`, etc.), and sidebar control has a plain-English hover tooltip.
@@ -90,6 +91,8 @@ On first launch, the app scans all five folders (~2 s) and saves a local cache t
   - Ligands where different model architectures disagreed on the same dataset
   - Custom comparisons: **Correct on Model/Dataset A ✓ AND Wrong on Model/Dataset B ✗**
   - Hardest ligands where all models failed
+- **Clickable Prediction Matrix → True vs. Predicted 3D Popout:** Click any cell in the `Model × Dataset (TU / TP / UP)` grid to open a synchronized popout comparing the **true ligand** against the **predicted class** (from RCSB CCD ideal 3D geometry or a real dataset exemplar, plus optional extra classes) at **exact 1:1 physical Ångström scale** inside the **exact same point cloud** with synced zoom/rotation, side-by-side 2D diagrams, and size/weight comparison. *(Note: `Certainty` is always the softmax probability for the `#1 predicted class`, and `#Rank` is the rank of the `true class`.)*
+- **🔬 Class Explorer Page:** Inspect any of the 91 evaluated classes (or all 1,079 PDB codes): view its canonical 2D & 3D structure, browse 2–5 real cryo-EM instances Kabsch-aligned to the same orientation & scale, inspect per-model × per-dataset accuracy and top confused classes, and compare any class against its top confusions side-by-side in 3D.
 - **Presentation Mode:** Toggle **Presentation Mode** at the top of the sidebar to completely hide all prediction CSV filters, tile badges, and performance tables for clean slides and presentations.
 
 ### 2D Structure Card & Desktop PyMOL / ChimeraX Export
