@@ -30,12 +30,12 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = ROOT / "configs"
 CHECKPOINT_PATTERN = re.compile(
     r"^final-hpo-(?P<model>radialCNN|spectral)-(?P<data>TP|TU|UP)"
-    r"(?:-min_val_loss)?$"
+    r"(?:-min_val_loss(?:_grouped)?)?$"
 )
 DATASETS = {
-    "TP": "thresholded_transform_probabilistic",
-    "TU": "thresholded_transform_uniform",
-    "UP": "unthresholded_transform_probabilistic",
+    "TP": "thresholded_transform_probabilistic_2000pts",
+    "TU": "thresholded_transform_uniform_2000pts",
+    "UP": "unthresholded_transform_probabilistic_2000pts",
 }
 MODEL_CLASSES = {
     "radialCNN": RadialShellCNN1d,
