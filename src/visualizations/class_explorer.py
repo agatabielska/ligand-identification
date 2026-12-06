@@ -92,6 +92,12 @@ def _sync_ce_cloud(source_key: str) -> None:
         st.session_state["ce_cloud_sidebar"] = val
 
 
+def _set_ce_cloud(ckey: str) -> None:
+    if ckey in CE_CLOUD_LABELS:
+        st.session_state["ce_cloud_key"] = ckey
+        st.session_state["ce_cloud_sidebar"] = ckey
+
+
 def _dataset_switcher_bar(widget_key: str, label: str = "Active point-cloud dataset (synced everywhere)") -> str:
     """Render an inline row of dataset buttons that updates the selected dataset across all sections."""
     cur = _ensure_ce_cloud_state()
@@ -104,16 +110,15 @@ def _dataset_switcher_bar(widget_key: str, label: str = "Active point-cloud data
             if ckey in CLOUD_SPEC_BY_KEY
             else "Show chemical structure only (no point cloud) across all sections"
         )
-        if col.button(
+        col.button(
             clbl,
             key=f"{widget_key}_{ckey}",
             type="primary" if is_active else "secondary",
             width="stretch",
             help=tip,
-        ):
-            st.session_state["ce_cloud_key"] = ckey
-            st.session_state["ce_cloud_sidebar"] = ckey
-            st.rerun()
+            on_click=_set_ce_cloud,
+            args=(ckey,),
+        )
     return st.session_state["ce_cloud_key"]
 
 

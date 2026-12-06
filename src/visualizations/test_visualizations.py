@@ -339,6 +339,16 @@ class TestStreamlitAppEndToEnd(unittest.TestCase):
         at = AppTest.from_file("src/visualizations/class_explorer.py", default_timeout=45)
         at.run()
         self.assertEqual(len(at.exception), 0, f"Class Explorer exceptions: {at.exception}")
+        # Clicking inline 'Molecule Only' and 'UP' dataset buttons must sync cleanly without error
+        mol_btns = [b for b in at.button if b.label == "Molecule Only"]
+        self.assertGreater(len(mol_btns), 0)
+        mol_btns[0].click().run()
+        self.assertEqual(len(at.exception), 0, f"Molecule Only button exception: {at.exception}")
+        self.assertEqual(at.session_state["ce_cloud_key"], "none")
+        up_btns = [b for b in at.button if b.label == "UP"]
+        up_btns[0].click().run()
+        self.assertEqual(len(at.exception), 0, f"UP button exception: {at.exception}")
+        self.assertEqual(at.session_state["ce_cloud_key"], "unthresholded_probabilistic")
         cmp_btns = [b for b in at.button if b.label.startswith("Compare")]
         self.assertGreater(len(cmp_btns), 0)
         cmp_btns[0].click().run()
