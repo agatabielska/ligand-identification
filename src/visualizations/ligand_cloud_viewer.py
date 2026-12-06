@@ -927,6 +927,11 @@ def render_page() -> None:
     xai_imp_alpha = True
     xai_include_density = False
 
+    xai_custom_models: list[str] = []
+    xai_custom_datasets: list[str] = []
+    xai_custom_methods: list[str] = []
+    xai_custom_target_mode = "pred"
+
     if sample_has_xai:
         if "lcv_xai_on" not in st.session_state:
             st.session_state["lcv_xai_on"] = bool(only_xai)
@@ -942,6 +947,7 @@ def render_page() -> None:
                     "XAI comparison mode",
                     [
                         "Compare All 4 XAI Methods",
+                        "Custom Grid (Models × Datasets × Methods)",
                         "Compare Models",
                         "Compare Datasets (TU / TP / UP)",
                         "Predicted vs. True (Misclassified)",
@@ -949,7 +955,7 @@ def render_page() -> None:
                     ],
                     index=0,
                     key="lcv_xai_view_mode",
-                    help="Switch between comparing all 4 XAI methods side-by-side, comparing models, comparing TU/TP/UP datasets, Predicted vs. True on errors, or overlaying XAI onto the 5-Cloud View.",
+                    help="Switch between all 4 XAI methods, a free-form Models × Datasets × Methods grid, comparing models, comparing TU/TP/UP datasets, Predicted vs. True, or 5-Cloud Overlay.",
                 )
                 xai_cmap = DIVERGING_CMAPS[
                     xt3.selectbox(
@@ -975,7 +981,46 @@ def render_page() -> None:
                 avail_d = xai.datasets_for_sample(selected_id)
                 r2c1, r2c2, r2c3, r2c4, r2c5 = st.columns([1.2, 1.1, 1.3, 1.2, 1.1])
 
-                if xai_view_mode == "Compare All 4 XAI Methods":
+                if xai_view_mode == "Custom Grid (Models × Datasets × Methods)":
+                    xai_custom_models = r2c1.multiselect(
+                        "Models",
+                        avail_m,
+                        default=avail_m,
+                        format_func=lambda m: MODEL_DISPLAY_NAMES.get(m, m),
+                        key="lcv_xc_models",
+                    )
+                    xai_custom_datasets = r2c2.multiselect(
+                        "Datasets",
+                        avail_d,
+                        default=avail_d,
+                        key="lcv_xc_datasets",
+                    )
+                    xai_custom_methods = r2c3.multiselect(
+                        "XAI Methods",
+                        list(METHODS),
+                        default=["rise"],
+                        format_func=lambda m: METHOD_LABELS[m],
+                        key="lcv_xc_methods",
+                    )
+                    has_any_t = any(
+                        "true" in xai.available_targets(m, d, selected_id)
+                        for m in (xai_custom_models or avail_m)
+                        for d in (xai_custom_datasets or avail_d)
+                    )
+                    t_choices = ["pred", "true", "both"] if has_any_t else ["pred"]
+                    xai_custom_target_mode = r2c4.selectbox(
+                        "Target",
+                        t_choices,
+                        format_func=lambda t: {
+                            "pred": "Predicted",
+                            "true": "True (if wrong)",
+                            "both": "Both Pred & True",
+                        }[t],
+                        key="lcv_xc_target",
+                    )
+                    xai_imp_alpha = r2c5.checkbox("Importance α", value=True, key="lcv_xai_imp_alpha")
+
+                elif xai_view_mode == "Compare All 4 XAI Methods":
                     xai_model = r2c1.selectbox(
                         "Model", avail_m, format_func=lambda m: MODEL_DISPLAY_NAMES.get(m, m), key="lcv_xm_m"
                     )
@@ -1080,7 +1125,30 @@ def render_page() -> None:
 
     if xai_enabled and xai_view_mode != "5-Cloud Overlay (Density + XAI on TU/TP/UP)":
         panel_specs: list[tuple[str, str, str, str]] = []
-        if xai_view_mode == "Compare All 4 XAI Methods":
+        if xai_view_mode == "Custom Grid (Models × Datasets × Methods)":
+            sel_ms = xai_custom_models or xai.models_for_sample(selected_id)
+            sel_ds = xai_custom_datasets or xai.datasets_for_sample(selected_id)
+            sel_meths = xai_custom_methods or ["rise"]
+            for m_name in sel_ms:
+                for d_code in sel_ds:
+                    avail_t = xai.available_targets(m_name, d_code, selected_id)
+                    if not avail_t:
+                        continue
+                    if xai_custom_target_mode == "both":
+                        t_list = avail_t
+                    elif xai_custom_target_mode == "true":
+                        t_list = ["true"] if "true" in avail_t else ["pred"]
+                    else:
+                        t_list = ["pred"]
+                    for meth_key in sel_meths:
+                        for tk in t_list:
+                            panel_specs.append((m_name, d_code, meth_key, tk))
+            if len(panel_specs) > 12:
+                st.caption(
+                    f"Showing first **12** of {len(panel_specs)} selected panels so every 3D viewport stays legible."
+                )
+                panel_specs = panel_specs[:12]
+        elif xai_view_mode == "Compare All 4 XAI Methods":
             for m_key in METHODS:
                 panel_specs.append((xai_model, xai_ds, m_key, xai_target))
         elif xai_view_mode == "Compare Models":

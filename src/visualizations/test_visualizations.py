@@ -395,6 +395,7 @@ class TestStreamlitAppEndToEnd(unittest.TestCase):
             self.assertEqual(len(at.exception), 0, f"Only XAI filter exceptions: {at.exception}")
             self.assertTrue(at.session_state["lcv_xai_on"])
             for mode_opt in (
+                "Custom Grid (Models × Datasets × Methods)",
                 "Compare Models",
                 "Compare Datasets (TU / TP / UP)",
                 "Predicted vs. True (Misclassified)",
@@ -452,6 +453,7 @@ class TestStreamlitAppEndToEnd(unittest.TestCase):
         xai = load_xai_catalog()
         if xai.has_data:
             for opt in (
+                "Custom Grid (Models × Datasets × Methods)",
                 "Compare Models",
                 "Compare Datasets (TU / TP / UP)",
                 "Predicted vs. True (Misclassified)",

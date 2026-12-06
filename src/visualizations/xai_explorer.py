@@ -44,6 +44,7 @@ from src.visualizations.xai_index import (
     METHOD_LABELS,
     METHODS,
     MODEL_DISPLAY_NAMES,
+    assemble_xai_comparison_panels,
     build_ins_del_figure,
     format_flag_chips,
     to_signed_cloud,
@@ -154,6 +155,7 @@ def render_page() -> None:
             "Comparison layout",
             [
                 "Compare 4 Methods",
+                "Custom Grid (Models × Datasets × Methods)",
                 "Compare Models",
                 "Compare Datasets (TU / TP / UP)",
                 "Predicted vs. True (Misclassified)",
@@ -310,7 +312,55 @@ def render_page() -> None:
         panel_specs: list[tuple[str, str, str, str]] = []  # (model, dataset, method, target_kind)
         c1, c2, c3, c4 = st.columns(4)
 
-        if comp_mode == "Compare 4 Methods":
+        if comp_mode == "Custom Grid (Models × Datasets × Methods)":
+            sel_ms = c1.multiselect(
+                "Models",
+                avail_models,
+                default=avail_models,
+                format_func=lambda m: MODEL_DISPLAY_NAMES.get(m, m),
+                key="xai_cg_m",
+            )
+            sel_ds_list = c2.multiselect(
+                "Datasets",
+                avail_datasets,
+                default=avail_datasets,
+                key="xai_cg_d",
+            )
+            sel_meths = c3.multiselect(
+                "XAI Methods",
+                list(METHODS),
+                default=["rise"],
+                format_func=lambda m: METHOD_LABELS[m],
+                key="xai_cg_meth",
+            )
+            has_any_t = any(
+                "true" in xai.available_targets(m, d, selected_sid)
+                for m in (sel_ms or avail_models)
+                for d in (sel_ds_list or avail_datasets)
+            )
+            t_mode = c4.selectbox(
+                "Target",
+                ["pred", "true", "both"] if has_any_t else ["pred"],
+                format_func=lambda t: {"pred": "Predicted", "true": "True (if wrong)", "both": "Both Pred & True"}[t],
+                key="xai_cg_t",
+            )
+            include_density = False
+            for m_name in sel_ms or avail_models:
+                for d_code in sel_ds_list or avail_datasets:
+                    avail_t = xai.available_targets(m_name, d_code, selected_sid)
+                    if not avail_t:
+                        continue
+                    t_list = avail_t if t_mode == "both" else (["true"] if (t_mode == "true" and "true" in avail_t) else ["pred"])
+                    for meth_key in sel_meths or ["rise"]:
+                        for tk in t_list:
+                            panel_specs.append((m_name, d_code, meth_key, tk))
+            if len(panel_specs) > 12:
+                st.caption(
+                    f"Showing first **12** of {len(panel_specs)} selected panels so every 3D viewport stays legible."
+                )
+                panel_specs = panel_specs[:12]
+
+        elif comp_mode == "Compare 4 Methods":
             sel_model = c1.selectbox(
                 "Model", avail_models, format_func=lambda m: MODEL_DISPLAY_NAMES.get(m, m), key="xai_c1_m"
             )
@@ -392,94 +442,25 @@ def render_page() -> None:
                 panel_specs.append((sel_model, sel_ds, sel_method, "pred"))
                 panel_specs.append((sel_model, sel_ds, sel_method, "true"))
 
-        # Assemble synchronized Three.js panels
-        clouds_out: list[CloudData | None] = []
-        titles_out: list[str | None] = []
-        subs_out: list[str | None] = []
-        cmodes_out: list[str | None] = []
-        cmaps_out: list[str | None] = []
-        scales_out: list[float | None] = []
-
-        curves_for_plot: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        diag_rows: list[dict[str, Any]] = []
-
-        if include_density and panel_specs:
-            ref_ds = panel_specs[0][1]
-            ref_ckey = DATASET_TO_CLOUD_KEY[ref_ds]
-            if ref_ckey in loaded_clouds:
-                rc = loaded_clouds[ref_ckey]
-                clouds_out.append(rc)
-                titles_out.append(f"Input Density ({ref_ds})")
-                subs_out.append(f"{rc.displayed_count:,} pts · density [{rc.vmin:.2f}, {rc.vmax:.2f}]")
-                cmodes_out.append("density")
-                cmaps_out.append("ice")
-                scales_out.append(None)
-
-        for m_name, ds_code, meth_key, t_kind in panel_specs:
-            ckey = DATASET_TO_CLOUD_KEY[ds_code]
-            base_cloud = loaded_clouds.get(ckey)
-            scores = xai.get_scores(m_name, ds_code, selected_sid, meth_key, t_kind)
-            mrow = xai.get_metric_row(m_name, ds_code, selected_sid, meth_key, t_kind)
-            crv = xai.get_curves(m_name, ds_code, selected_sid, meth_key, t_kind)
-            if base_cloud is None or scores is None or len(scores) != base_cloud.displayed_count:
-                continue
-
-            signed_c, s_scale = to_signed_cloud(base_cloud, scores, clip_pct=clip_pct)
-            clouds_out.append(signed_c)
-            m_lbl = MODEL_DISPLAY_NAMES.get(m_name, m_name)
-            meth_lbl = METHOD_LABELS[meth_key]
-            t_cls = mrow["target_class"] if mrow else ""
-            if comp_mode == "Compare 4 Methods":
-                p_title = meth_lbl
-                c_lbl = meth_lbl
-            elif comp_mode == "Compare Models":
-                p_title = f"{m_lbl} ({ds_code})"
-                c_lbl = m_lbl
-            elif comp_mode == "Compare Datasets (TU / TP / UP)":
-                p_title = f"{ds_code} — {m_lbl}"
-                c_lbl = ds_code
-            else:
-                role = "Predicted" if t_kind == "pred" else "True Class"
-                p_title = f"{role}: {t_cls} ({meth_lbl})"
-                c_lbl = f"{role}: {t_cls}"
-
-            titles_out.append(p_title)
-            if mrow is not None:
-                ok_s = "✓" if not mrow.get("is_misclassified") else "✗"
-                subs_out.append(
-                    f"{ok_s} Pred {mrow['pred_class']} ({float(mrow['pred_prob'])*100:.0f}%) · "
-                    f"Target {t_cls} · Ins−Del {float(mrow['ins_del_gap']):+.2f}"
-                )
-                diag_rows.append(
-                    {
-                        "Panel": p_title,
-                        "Model": m_lbl,
-                        "Dataset": ds_code,
-                        "Method": meth_lbl,
-                        "Target": f"{t_cls} ({t_kind})",
-                        "Pred (Prob)": f"{'✓' if not mrow['is_misclassified'] else '✗'} {mrow['pred_class']} ({float(mrow['pred_prob'])*100:.1f}%)",
-                        "Base Margin": round(float(mrow["baseline_margin"]), 3),
-                        "Ins AUC": round(float(mrow["insertion_auc"]), 3),
-                        "Del AUC": round(float(mrow["deletion_auc"]), 3),
-                        "Ins−Del Gap": round(float(mrow["ins_del_gap"]), 3),
-                        "Surrogate R²": (
-                            round(float(mrow["surrogate_r2"]), 3)
-                            if pd.notna(mrow.get("surrogate_r2")) and str(mrow.get("surrogate_r2")) != ""
-                            else None
-                        ),
-                        "Small": bool(mrow["is_small_cloud"]),
-                        "Flat": bool(mrow["is_flat_attribution"]),
-                        "Default-Pred": bool(mrow["is_default_prediction"]),
-                    }
-                )
-            else:
-                subs_out.append(None)
-
-            cmodes_out.append("diverging")
-            cmaps_out.append(cmap_key)
-            scales_out.append(s_scale)
-            if crv is not None:
-                curves_for_plot[c_lbl] = crv
+        # Assemble synchronized Three.js panels via shared helper
+        assembled = assemble_xai_comparison_panels(
+            xai=xai,
+            loaded_clouds=loaded_clouds,
+            sample_id=selected_sid,
+            comp_mode=comp_mode,
+            panel_specs=panel_specs,
+            cmap_key=cmap_key,
+            clip_pct=clip_pct,
+            include_density=include_density,
+        )
+        clouds_out = assembled["clouds"]
+        titles_out = assembled["titles"]
+        subs_out = assembled["subtitles"]
+        cmodes_out = assembled["color_modes"]
+        cmaps_out = assembled["colormaps"]
+        scales_out = assembled["scales"]
+        curves_for_plot = assembled["curves"]
+        diag_rows = assembled["diag_rows"]
 
         if not clouds_out:
             st.warning("No matching XAI attribution panels could be assembled for this selection.")

@@ -336,6 +336,12 @@ def assemble_xai_comparison_panels(
             cmaps_out.append("ice")
             scales_out.append(None)
 
+    # Detect which dimensions vary across panel_specs so custom grid titles are concise & unambiguous
+    n_u_models = len({p[0] for p in panel_specs})
+    n_u_ds = len({p[1] for p in panel_specs})
+    n_u_meth = len({p[2] for p in panel_specs})
+    n_u_tgt = len({p[3] for p in panel_specs})
+
     for m_name, ds_code, meth_key, t_kind in panel_specs:
         ckey = DATASET_TO_CLOUD_KEY[ds_code]
         base_cloud = loaded_clouds.get(ckey)
@@ -354,7 +360,19 @@ def assemble_xai_comparison_panels(
         meth_lbl = METHOD_LABELS[meth_key]
         t_cls = mrow["target_class"] if mrow else ""
 
-        if "4" in comp_mode and "Method" in comp_mode:
+        if "Custom" in comp_mode:
+            parts = []
+            if n_u_models > 1 or (n_u_ds == 1 and n_u_meth == 1):
+                parts.append(m_lbl)
+            if n_u_ds > 1 or n_u_models > 1:
+                parts.append(ds_code)
+            if n_u_meth > 1 or not parts:
+                parts.append(meth_lbl)
+            if n_u_tgt > 1:
+                parts.append(f"{'Pred' if t_kind == 'pred' else 'True'}: {t_cls}")
+            p_title = " · ".join(parts)
+            c_lbl = p_title
+        elif "4" in comp_mode and "Method" in comp_mode:
             p_title = meth_lbl
             c_lbl = meth_lbl
         elif "Model" in comp_mode:

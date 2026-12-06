@@ -774,6 +774,15 @@ function computeTiles(W, H) {
       { x: 2 * wBot, y: topH, w: W - 2 * wBot, h: botH },
     ];
   }
+  if (n === 8) {
+    const tw = W / 4, th = H / 2;
+    return panelScenes.map((_, i) => ({
+      x: (i % 4) * tw,
+      y: Math.floor(i / 4) * th,
+      w: tw,
+      h: th,
+    }));
+  }
   const cols = Math.ceil(Math.sqrt(n));
   const rows = Math.ceil(n / cols);
   const tw = W / cols, th = H / rows;
