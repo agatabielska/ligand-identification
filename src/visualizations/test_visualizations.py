@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from src.visualizations.chemistry import (
+    add_missing_hydrogens,
     align_ligand_to_density,
     apply_rigid_transform_to_cloud,
     fetch_ccd_ideal_structure,
@@ -267,6 +268,20 @@ class TestDataAndPredictions(unittest.TestCase):
         self.assertNotEqual(s.source, "rcsb_ccd_ideal")
         al = align_ligand_to_density(s, load_dense_zyx(nt_path), use_cache=False)
         self.assertGreaterEqual(al.heavy_in_density_frac, 0.90)
+
+        # Verify automatic hydrogen placement adds valid C-H / N-H / O-H bonds (~0.9-1.15 Å)
+        n_h_before = sum(1 for a in al.structure.atoms if a.element == "H")
+        al_h = add_missing_hydrogens(al)
+        n_h_after = sum(1 for a in al_h.structure.atoms if a.element == "H")
+        self.assertGreater(n_h_after, n_h_before)
+        h_bond_lens = [
+            float(np.linalg.norm(al_h.coords_xyz[b.atom1_idx] - al_h.coords_xyz[b.atom2_idx]))
+            for b in al_h.structure.bonds
+            if al_h.structure.atoms[b.atom1_idx].element == "H"
+            or al_h.structure.atoms[b.atom2_idx].element == "H"
+        ]
+        self.assertGreater(len(h_bond_lens), 0)
+        self.assertTrue(all(0.85 <= d <= 1.25 for d in h_bond_lens), f"Unexpected H bond lengths: {h_bond_lens}")
 
     def test_ccd_pca_fitting_and_class_summary(self) -> None:
         preds = load_predictions_catalog()

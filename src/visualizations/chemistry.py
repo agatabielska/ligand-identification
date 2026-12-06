@@ -1157,6 +1157,155 @@ def apply_rigid_transform_to_ligand(
     )
 
 
+def _rotation_between_vectors(v_src: np.ndarray, v_dst: np.ndarray) -> np.ndarray:
+    """Return a 3x3 proper rotation matrix rotating unit vector v_src onto unit vector v_dst."""
+    a = v_src / (np.linalg.norm(v_src) + 1e-12)
+    b = v_dst / (np.linalg.norm(v_dst) + 1e-12)
+    dot = float(np.clip(np.dot(a, b), -1.0, 1.0))
+    if dot > 1.0 - 1e-8:
+        return np.eye(3, dtype=np.float64)
+    if dot < -1.0 + 1e-8:
+        ref = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        axis = np.cross(a, ref)
+        axis /= np.linalg.norm(axis) + 1e-12
+        # 180-degree rotation around axis: R = 2*u*u^T - I
+        return 2.0 * np.outer(axis, axis) - np.eye(3, dtype=np.float64)
+    v = np.cross(a, b)
+    s = np.linalg.norm(v)
+    vx = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + vx + (vx @ vx) * ((1.0 - dot) / (s * s))
+
+
+def add_missing_hydrogens(aligned: AlignedLigand) -> AlignedLigand:
+    """Geometrically place missing hydrogens from the RCSB CCD ideal dictionary onto an aligned ligand.
+
+    Most cryo-EM PDB files omit hydrogens because they are not resolved at 2.5-4 Å resolution.
+    For each missing hydrogen in the CCD ideal structure, we fit the parent heavy atom's local
+    bonding neighborhood (parent + bonded heavy neighbors) via proper rigid rotation onto the
+    experimental heavy-atom coordinates, preserving exact chemical bond lengths and angles.
+    """
+    s = aligned.structure
+    try:
+        ccd = fetch_ccd_ideal_structure(s.comp_id)
+    except Exception:
+        return aligned
+
+    # Build lookup of existing atoms & aligned coords by atom_id
+    exp_idx_by_id = {a.atom_id: i for i, a in enumerate(s.atoms)}
+    exp_coords = aligned.coords_xyz.astype(np.float64)
+
+    ccd_coords = np.array([[a.x, a.y, a.z] for a in ccd.atoms], dtype=np.float64)
+    ccd_adj: list[list[int]] = [[] for _ in ccd.atoms]
+    for b in ccd.bonds:
+        ccd_adj[b.atom1_idx].append(b.atom2_idx)
+        ccd_adj[b.atom2_idx].append(b.atom1_idx)
+
+    # Identify CCD hydrogens missing from the experimental structure
+    missing_h_by_parent: dict[int, list[int]] = {}
+    for hi, ha in enumerate(ccd.atoms):
+        if ha.element.upper() != "H":
+            continue
+        if ha.atom_id in exp_idx_by_id:
+            continue
+        parents = [ni for ni in ccd_adj[hi] if ccd.atoms[ni].element.upper() != "H"]
+        if not parents:
+            continue
+        pi = parents[0]
+        if ccd.atoms[pi].atom_id not in exp_idx_by_id:
+            continue
+        missing_h_by_parent.setdefault(pi, []).append(hi)
+
+    if not missing_h_by_parent:
+        return aligned
+
+    new_atoms = list(s.atoms)
+    new_coords_list = [c for c in exp_coords]
+    new_bonds = list(s.bonds)
+    existing_pairs = {(min(b.atom1_idx, b.atom2_idx), max(b.atom1_idx, b.atom2_idx)) for b in new_bonds}
+
+    for pi, h_indices in missing_h_by_parent.items():
+        p_id = ccd.atoms[pi].atom_id
+        exp_pi = exp_idx_by_id[p_id]
+        p_ccd = ccd_coords[pi]
+        p_exp = exp_coords[exp_pi]
+
+        # Gather heavy neighbors of parent present in both CCD and experimental structure
+        heavy_nbrs = [
+            ni
+            for ni in ccd_adj[pi]
+            if ccd.atoms[ni].element.upper() != "H" and ccd.atoms[ni].atom_id in exp_idx_by_id
+        ]
+
+        # Build local anchor set (parent + 1-hop heavy neighbors, plus 2-hop heavy neighbor if only 1 neighbor)
+        anchor_ccd = [p_ccd]
+        anchor_exp = [p_exp]
+        for ni in heavy_nbrs:
+            anchor_ccd.append(ccd_coords[ni])
+            anchor_exp.append(exp_coords[exp_idx_by_id[ccd.atoms[ni].atom_id]])
+        if len(heavy_nbrs) == 1:
+            n1 = heavy_nbrs[0]
+            for n2 in ccd_adj[n1]:
+                if n2 != pi and ccd.atoms[n2].element.upper() != "H" and ccd.atoms[n2].atom_id in exp_idx_by_id:
+                    anchor_ccd.append(ccd_coords[n2])
+                    anchor_exp.append(exp_coords[exp_idx_by_id[ccd.atoms[n2].atom_id]])
+                    break
+
+        if len(anchor_ccd) >= 3:
+            # Proper Kabsch rotation anchored at parent P (vectors relative to P)
+            P_vec = np.array(anchor_ccd[1:], dtype=np.float64) - p_ccd
+            Q_vec = np.array(anchor_exp[1:], dtype=np.float64) - p_exp
+            H_mat = P_vec.T @ Q_vec
+            U, _, Vt = np.linalg.svd(H_mat)
+            d = np.linalg.det(Vt.T @ U.T)
+            R = Vt.T @ np.diag([1.0, 1.0, 1.0 if d >= 0 else -1.0]) @ U.T
+        elif len(anchor_ccd) == 2:
+            R = _rotation_between_vectors(anchor_ccd[1] - p_ccd, anchor_exp[1] - p_exp)
+        else:
+            R = np.eye(3, dtype=np.float64)
+
+        for hi in h_indices:
+            ha = ccd.atoms[hi]
+            h_pos = (ccd_coords[hi] - p_ccd) @ R.T + p_exp
+            new_idx = len(new_atoms)
+            new_atoms.append(
+                AtomRecord(
+                    atom_id=ha.atom_id,
+                    element="H",
+                    x=float(h_pos[0]),
+                    y=float(h_pos[1]),
+                    z=float(h_pos[2]),
+                    formal_charge=0,
+                )
+            )
+            new_coords_list.append(h_pos)
+            pair = (min(exp_pi, new_idx), max(exp_pi, new_idx))
+            if pair not in existing_pairs:
+                existing_pairs.add(pair)
+                new_bonds.append(BondRecord(exp_pi, new_idx, order=1, aromatic=False))
+
+    updated_struct = LigandStructure(
+        sample_id=s.sample_id,
+        pdb_id=s.pdb_id,
+        chain=s.chain,
+        resseq=s.resseq,
+        comp_id=s.comp_id,
+        atoms=tuple(new_atoms),
+        bonds=tuple(new_bonds),
+        metadata=s.metadata,
+        source=s.source,
+        bonds_source=s.bonds_source,
+        raw_cif=s.raw_cif,
+    )
+    return AlignedLigand(
+        structure=updated_struct,
+        coords_xyz=np.array(new_coords_list, dtype=np.float32),
+        translation_xyz=aligned.translation_xyz,
+        xcorr_shift_voxels_zyx=aligned.xcorr_shift_voxels_zyx,
+        heavy_in_density_frac=aligned.heavy_in_density_frac,
+        alignment_method=aligned.alignment_method,
+    )
+
+
 def structure_to_viewer_payload(aligned: AlignedLigand) -> dict[str, Any]:
     """Serialize aligned chemical structure into a compact JSON payload for Three.js."""
     s = aligned.structure

@@ -27,6 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.visualizations.chemistry import (
     AlignedLigand,
+    add_missing_hydrogens,
     apply_rigid_transform_to_cloud,
     orient_structure_to_cloud,
 )
@@ -191,6 +192,8 @@ def open_prediction_comparison_dialog(
                 target_center_xyz=ref_center,
                 auto_rotate=auto_rot,
             )
+            if base_viewer_options.get("show_hydrogens"):
+                al_pred = add_missing_hydrogens(al_pred)
             panel_mols.append(al_pred)
             panel_clouds.append(chosen_cloud)
             panel_titles.append(f"{role_lbl}: {code} ({src_tag})")
@@ -575,14 +578,6 @@ def render_page() -> None:
             disabled=(not density_alpha or cloud_mode != "points"),
             help="Boosts the visibility of faint outer noise voxels (0.0 = default clean core; increase toward 1.0 to reveal the full spatial extent of background noise).",
         )
-        floor_pct = st.slider(
-            "Display floor (% of max density)",
-            0.0,
-            50.0,
-            0.0,
-            1.0,
-            help="Hides low-density voxels below this fraction of each cloud's max (display only).",
-        )
         point_size = st.slider("Point size", 1.5, 10.0, 4.5, 0.5) if cloud_mode == "points" else 4.5
         sphere_radius = st.slider("Sphere radius (Å)", 0.05, 0.35, 0.14, 0.01) if cloud_mode == "spheres" else 0.14
         raw_cap_map = {"20,000 pts": 20000, "50,000 pts (Recommended)": 50000, "100,000 pts": 100000, "All points": 0}
@@ -634,6 +629,8 @@ def render_page() -> None:
         try:
             with st.spinner(f"Fetching & aligning real PDB structure for {selected_id}..."):
                 aligned = get_aligned_ligand(selected_id, pdb_id, chain, resseq, comp_id, str(ref_path))
+                if show_hydrogens:
+                    aligned = add_missing_hydrogens(aligned)
         except Exception as exc:
             chem_error = str(exc)
 
@@ -645,7 +642,7 @@ def render_page() -> None:
         cloud_paths[spec.key] = p
         if p is not None and p.exists():
             cap = raw_max_points if spec.is_raw else 0
-            loaded_clouds[spec.key] = get_cloud_cached(str(p), spec.key, floor_pct / 100.0, cap)
+            loaded_clouds[spec.key] = get_cloud_cached(str(p), spec.key, 0.0, cap)
 
     shape_xyz = next(iter(loaded_clouds.values())).shape_xyz if loaded_clouds else (60, 60, 60)
 
