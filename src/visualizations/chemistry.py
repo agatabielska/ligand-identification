@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
-from src.visualizations.data_index import CACHE_DIR, VOXEL_SIZE_ANGSTROM
+from src.visualizations.data_index import CACHE_DIR, VOXEL_SIZE_ANGSTROM, CloudData
 
 LIGAND_CACHE_DIR = CACHE_DIR / "ligands"
 CCD_CACHE_DIR = CACHE_DIR / "ccd"
@@ -168,6 +168,18 @@ class AlignedLigand:
     xcorr_shift_voxels_zyx: tuple[int, int, int]
     heavy_in_density_frac: float
     alignment_method: str  # "bbox+fft_xcorr", "ion_peak", "bbox_only"
+
+
+@dataclass(frozen=True)
+class RigidCoOrientation:
+    rotation: np.ndarray  # (3, 3) float64 proper rotation matrix (det = +1)
+    src_center: np.ndarray  # (3,) float64 center in source cloud Ångström frame
+    dst_center: np.ndarray  # (3,) float64 center in reference cloud Ångström frame
+    rmsd: float
+    matched_atoms: int
+    detected_chain: str
+    is_chain_swap: bool
+    src_in_density_frac: float
 
 
 # ---------------------------------------------------------------------------
@@ -761,6 +773,141 @@ def align_ligand_to_density(
         xcorr_shift_voxels_zyx=shift_zyx,
         heavy_in_density_frac=frac,
         alignment_method=method,
+    )
+
+
+def compute_rigid_co_orientation(
+    src_aligned: AlignedLigand,
+    dst_aligned: AlignedLigand,
+    is_chain_swap: bool,
+) -> RigidCoOrientation:
+    """Compute a proper 3D rigid transform (Kabsch, det(R)=+1) mapping src_aligned -> dst_aligned."""
+    src_map = {
+        a.atom_id: c
+        for a, c in zip(src_aligned.structure.atoms, src_aligned.coords_xyz)
+        if a.element.upper() != "H"
+    }
+    dst_map = {
+        a.atom_id: c
+        for a, c in zip(dst_aligned.structure.atoms, dst_aligned.coords_xyz)
+        if a.element.upper() != "H"
+    }
+    common = sorted(set(src_map) & set(dst_map))
+    if not common:
+        # Fallback to centroid translation
+        p_all = src_aligned.coords_xyz.astype(np.float64)
+        q_all = dst_aligned.coords_xyz.astype(np.float64)
+        return RigidCoOrientation(
+            rotation=np.eye(3, dtype=np.float64),
+            src_center=p_all.mean(axis=0),
+            dst_center=q_all.mean(axis=0),
+            rmsd=0.0,
+            matched_atoms=0,
+            detected_chain=src_aligned.structure.chain,
+            is_chain_swap=is_chain_swap,
+            src_in_density_frac=src_aligned.heavy_in_density_frac,
+        )
+
+    P = np.array([src_map[k] for k in common], dtype=np.float64)
+    Q = np.array([dst_map[k] for k in common], dtype=np.float64)
+    cP = P.mean(axis=0)
+    cQ = Q.mean(axis=0)
+
+    if is_chain_swap and len(common) >= 3:
+        H = (P - cP).T @ (Q - cQ)
+        U, _, Vt = np.linalg.svd(H)
+        d = np.linalg.det(Vt.T @ U.T)
+        R = Vt.T @ np.diag([1.0, 1.0, 1.0 if d >= 0 else -1.0]) @ U.T
+    else:
+        R = np.eye(3, dtype=np.float64)
+
+    P_aligned = (P - cP) @ R.T + cQ
+    rmsd = float(np.sqrt(((P_aligned - Q) ** 2).sum(axis=1).mean()))
+    return RigidCoOrientation(
+        rotation=R,
+        src_center=cP,
+        dst_center=cQ,
+        rmsd=rmsd,
+        matched_atoms=len(common),
+        detected_chain=src_aligned.structure.chain,
+        is_chain_swap=is_chain_swap,
+        src_in_density_frac=src_aligned.heavy_in_density_frac,
+    )
+
+
+def resolve_mismatched_cloud_alignment(
+    ref_aligned: AlignedLigand,
+    alt_dense_zyx: np.ndarray,
+) -> tuple[AlignedLigand, RigidCoOrientation]:
+    """Handle shape-mismatched thresholded blobs (e.g., case-swapped PDB chain collisions).
+
+    Checks whether the nominal chain or its swap-case counterpart (e.g. ``z`` <-> ``Z``)
+    matches ``alt_dense_zyx`` better, then computes the exact proper rigid transform
+    co-orienting the alternate cloud frame onto ``ref_aligned``.
+    """
+    ref_s = ref_aligned.structure
+    al_same = align_ligand_to_density(ref_s, alt_dense_zyx, use_cache=False)
+
+    best_al = al_same
+    is_swap = False
+
+    swapped_chain = ref_s.chain.swapcase()
+    if swapped_chain and swapped_chain != ref_s.chain:
+        swap_id = f"{ref_s.pdb_id}_{swapped_chain}_{ref_s.resseq}_{ref_s.comp_id}"
+        try:
+            swap_struct = fetch_ligand_structure(
+                swap_id, ref_s.pdb_id, swapped_chain, ref_s.resseq, ref_s.comp_id
+            )
+            if swap_struct.source != "rcsb_ccd_ideal" and len(swap_struct.atoms) > 0:
+                al_swap = align_ligand_to_density(swap_struct, alt_dense_zyx, use_cache=False)
+                # Prefer swapcase chain if it achieves better density overlap, or comparable overlap with better shape span match
+                if al_swap.heavy_in_density_frac > al_same.heavy_in_density_frac + 0.03:
+                    best_al = al_swap
+                    is_swap = True
+                elif abs(al_swap.heavy_in_density_frac - al_same.heavy_in_density_frac) <= 0.03:
+                    # Tie-break via bounding-box span consistency against alt_dense_zyx
+                    grid_ang = np.array(alt_dense_zyx.shape, dtype=np.float64) * VOXEL_SIZE_ANGSTROM
+
+                    def _span_err(al_cand: AlignedLigand) -> float:
+                        pts = al_cand.coords_xyz[:, [2, 1, 0]]
+                        pad = grid_ang - np.ptp(pts, axis=0)
+                        return float(np.std(pad))
+
+                    if _span_err(al_swap) < _span_err(al_same):
+                        best_al = al_swap
+                        is_swap = True
+        except Exception:
+            pass
+
+    transform = compute_rigid_co_orientation(best_al, ref_aligned, is_chain_swap=is_swap)
+    return best_al, transform
+
+
+def apply_rigid_transform_to_cloud(
+    cloud: CloudData,
+    transform: RigidCoOrientation,
+) -> CloudData:
+    """Apply a proper 3D rigid transform to a CloudData point cloud (Ångström coordinates)."""
+    if len(cloud.coords_xyz) == 0:
+        return cloud
+    pts = cloud.coords_xyz.astype(np.float64)
+    transformed = ((pts - transform.src_center) @ transform.rotation.T + transform.dst_center).astype(
+        np.float32
+    )
+    return CloudData(
+        key=cloud.key,
+        label=cloud.label,
+        coords_xyz=transformed,
+        values=cloud.values,
+        values_norm=cloud.values_norm,
+        shape_zyx=cloud.shape_zyx,
+        shape_xyz=cloud.shape_xyz,
+        total_nonzero=cloud.total_nonzero,
+        displayed_count=cloud.displayed_count,
+        vmin=cloud.vmin,
+        vmax=cloud.vmax,
+        is_sparse=cloud.is_sparse,
+        density_sampled=cloud.density_sampled,
     )
 
 

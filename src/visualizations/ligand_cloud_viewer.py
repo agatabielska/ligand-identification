@@ -26,10 +26,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.visualizations.chemistry import (
     AlignedLigand,
+    RigidCoOrientation,
     align_ligand_to_density,
+    apply_rigid_transform_to_cloud,
     fetch_ligand_2d_svg,
     fetch_ligand_structure,
     get_element_info,
+    resolve_mismatched_cloud_alignment,
 )
 from src.visualizations.data_index import (
     CLOUD_SPEC_BY_KEY,
@@ -84,6 +87,22 @@ def get_aligned_ligand(
     struct = fetch_ligand_structure(sample_id, pdb_id, chain, resseq, comp_id)
     dense_zyx = load_dense_zyx(Path(ref_density_path))
     return align_ligand_to_density(struct, dense_zyx)
+
+
+@st.cache_data(max_entries=128, show_spinner=False)
+def get_mismatched_co_orientation(
+    sample_id: str,
+    pdb_id: str,
+    chain: str,
+    resseq: str,
+    comp_id: str,
+    ref_density_path: str,
+    alt_density_path: str,
+) -> RigidCoOrientation:
+    ref_aligned = get_aligned_ligand(sample_id, pdb_id, chain, resseq, comp_id, ref_density_path)
+    alt_dense_zyx = load_dense_zyx(Path(alt_density_path))
+    _, transform = resolve_mismatched_cloud_alignment(ref_aligned, alt_dense_zyx)
+    return transform
 
 
 @st.cache_data(max_entries=256, show_spinner=False)
@@ -523,6 +542,11 @@ def render_page() -> None:
         theme = "dark" if theme_label == "Dark" else "light"
         default_h = 720 if is_five_view else 640
         viewport_height = st.slider("Viewer height (px)", 480, 960, default_h, 20)
+        auto_fix_mismatch = st.checkbox(
+            "Auto-co-orient mismatched clouds",
+            value=True,
+            help="When thresholded files have a different grid shape than NoThresholdBlobs (e.g. a PDB chain-case collision such as chain 'z' vs 'Z' in ajurga's folder), automatically detect the actual chain and rigidly rotate/align all 5 clouds onto the same molecule pose.",
+        )
 
         with st.expander("Dataset directories & cache"):
             for spec in CLOUD_SPECS:
@@ -565,6 +589,51 @@ def render_page() -> None:
             loaded_clouds[spec.key] = get_cloud_cached(str(p), spec.key, floor_pct / 100.0, cap)
 
     shape_xyz = next(iter(loaded_clouds.values())).shape_xyz if loaded_clouds else (60, 60, 60)
+
+    # Detect grid-shape mismatches between unthresholded and thresholded clouds (e.g. chain-case swap z <-> Z)
+    ref_cloud = loaded_clouds.get("no_threshold") or (next(iter(loaded_clouds.values())) if loaded_clouds else None)
+    mismatch_notice: str | None = None
+    if aligned is not None and ref_cloud is not None and ref_path is not None:
+        mismatched_keys = [
+            k for k, c in loaded_clouds.items() if c.shape_zyx != ref_cloud.shape_zyx
+        ]
+        if mismatched_keys:
+            # Prefer dense thresholded blob as the alignment reference for the mismatched group
+            alt_ref_key = "thresholded" if "thresholded" in mismatched_keys else mismatched_keys[0]
+            alt_ref_path = cloud_paths.get(alt_ref_key)
+            alt_shape_zyx = loaded_clouds[alt_ref_key].shape_zyx
+            if alt_ref_path is not None and alt_ref_path.exists():
+                co_orient = get_mismatched_co_orientation(
+                    selected_id, pdb_id, chain, resseq, comp_id, str(ref_path), str(alt_ref_path)
+                )
+                affected_labels = ", ".join(CLOUD_SPEC_BY_KEY[k].short_label for k in mismatched_keys)
+                if auto_fix_mismatch:
+                    for k in mismatched_keys:
+                        if loaded_clouds[k].shape_zyx == alt_shape_zyx:
+                            loaded_clouds[k] = apply_rigid_transform_to_cloud(loaded_clouds[k], co_orient)
+                if co_orient.is_chain_swap:
+                    action_txt = (
+                        f"Automatically co-oriented **{affected_labels}** from chain `{co_orient.detected_chain}` "
+                        f"onto chain `{chain}` (proper 3D Kabsch rotation, RMSD `{co_orient.rmsd:.2f} Å`) so all 5 synced views match."
+                        if auto_fix_mismatch
+                        else "Auto-co-orientation is disabled in the sidebar, so raw unrotated files from disk are shown."
+                    )
+                    mismatch_notice = (
+                        f"**Dataset chain-case mismatch detected on disk:** `NoThreshold` has grid `{ref_cloud.shape_zyx}` "
+                        f"(PDB chain `{chain}`), whereas **{affected_labels}** have grid `{alt_shape_zyx}` — matching PDB chain "
+                        f"**`{co_orient.detected_chain}`** (likely a case-insensitive filename collision when unpacking `cryoem_blobs`). "
+                        f"{action_txt}"
+                    )
+                else:
+                    action_txt = (
+                        f"Automatically re-centered **{affected_labels}** onto the shared molecule frame."
+                        if auto_fix_mismatch
+                        else "Auto-co-orientation is disabled in the sidebar."
+                    )
+                    mismatch_notice = (
+                        f"**Different crop box detected on disk:** `NoThreshold` has grid `{ref_cloud.shape_zyx}` "
+                        f"while **{affected_labels}** have grid `{alt_shape_zyx}`. {action_txt}"
+                    )
 
     # Header bar with hover tooltips on every metadata badge
     chem_title = aligned.structure.metadata.name if aligned else comp_id
@@ -620,6 +689,8 @@ def render_page() -> None:
 
     if chem_error:
         st.warning(f"Chemical structure could not be fetched ({chem_error}). Showing point clouds only.")
+    if mismatch_notice and not presentation_mode:
+        st.warning(mismatch_notice, icon="⚠️")
 
     # Assemble panels for Three.js viewer
     if is_five_view:

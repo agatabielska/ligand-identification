@@ -13,10 +13,12 @@ import numpy as np
 
 from src.visualizations.chemistry import (
     align_ligand_to_density,
+    apply_rigid_transform_to_cloud,
     fetch_ligand_structure,
     get_element_info,
     parse_ligand_from_cif,
     parse_mmcif_categories,
+    resolve_mismatched_cloud_alignment,
     structure_to_viewer_payload,
 )
 from src.visualizations.data_index import (
@@ -216,6 +218,40 @@ class TestDataAndPredictions(unittest.TestCase):
             self.assertIn("open_in_chimerax.cxc", names)
             self.assertIn(f"{sid}_no_threshold.mrc", names)
             self.assertEqual(zf.read(f"{sid}_no_threshold.mrc")[208:212], b"MAP ")
+
+    def test_7x3u_z_case_swap_co_orientation(self) -> None:
+        from scipy.spatial import cKDTree
+
+        cat = build_or_load_catalog()
+        sid = "7X3U_z_601_ADP"
+        entry = cat.get(sid)
+        if entry is None:
+            self.skipTest(f"{sid} not present in this environment")
+        nt_path = cat.resolve_path(sid, "no_threshold")
+        th_path = cat.resolve_path(sid, "thresholded")
+        assert nt_path is not None and th_path is not None
+
+        nt_dense = load_dense_zyx(nt_path)
+        th_dense = load_dense_zyx(th_path)
+        self.assertNotEqual(nt_dense.shape, th_dense.shape)
+
+        s_ref = fetch_ligand_structure(sid, entry["pdb_id"], entry["chain"], entry["resseq"], entry["comp_id"])
+        al_ref = align_ligand_to_density(s_ref, nt_dense)
+        _, co = resolve_mismatched_cloud_alignment(al_ref, th_dense)
+
+        self.assertTrue(co.is_chain_swap)
+        self.assertEqual(co.detected_chain, "Z")
+        self.assertAlmostEqual(float(np.linalg.det(co.rotation)), 1.0, places=5)
+        self.assertLess(co.rmsd, 1.0)
+
+        th_cloud = load_cloud(th_path, "thresholded")
+        th_aligned = apply_rigid_transform_to_cloud(th_cloud, co)
+        heavy_pts = np.array(
+            [c for a, c in zip(s_ref.atoms, al_ref.coords_xyz) if a.element != "H"],
+            dtype=np.float64,
+        )
+        dists, _ = cKDTree(th_aligned.coords_xyz).query(heavy_pts)
+        self.assertGreaterEqual(float((dists <= 1.0).mean()), 0.90)
 
 
 class TestStreamlitAppEndToEnd(unittest.TestCase):
