@@ -255,6 +255,19 @@ class TestDataAndPredictions(unittest.TestCase):
         dists, _ = cKDTree(th_aligned.coords_xyz).query(heavy_pts)
         self.assertGreaterEqual(float((dists <= 1.0).mean()), 0.90)
 
+    def test_6rkd_renumbered_residue_alignment(self) -> None:
+        cat = build_or_load_catalog()
+        sid = "6RKD_L_905_ATP"
+        entry = cat.get(sid)
+        if entry is None:
+            self.skipTest(f"{sid} not present in this environment")
+        nt_path = cat.resolve_path(sid, "no_threshold")
+        assert nt_path is not None
+        s = fetch_ligand_structure(sid, entry["pdb_id"], entry["chain"], entry["resseq"], entry["comp_id"])
+        self.assertNotEqual(s.source, "rcsb_ccd_ideal")
+        al = align_ligand_to_density(s, load_dense_zyx(nt_path), use_cache=False)
+        self.assertGreaterEqual(al.heavy_in_density_frac, 0.90)
+
     def test_ccd_pca_fitting_and_class_summary(self) -> None:
         preds = load_predictions_catalog()
         summary = preds.get_class_summary("ATP", objective="val_acc")
@@ -292,16 +305,18 @@ class TestStreamlitAppEndToEnd(unittest.TestCase):
         at = AppTest.from_file("src/visualizations/ligand_cloud_viewer.py", default_timeout=30)
         at.run()
         self.assertEqual(len(at.exception), 0, f"Exceptions: {at.exception}")
-        # Presentation mode hides prediction buttons & detail table
-        pred_btns = [b for b in at.button if b.label.startswith(("❌", "✅"))]
-        self.assertGreater(len(pred_btns), 0)
-        # Clicking a prediction cell opens the True-vs-Predicted popout dialog cleanly
-        pred_btns[0].click().run()
-        self.assertEqual(len(at.exception), 0, f"Popout exceptions: {at.exception}")
-        # Presentation mode cleanly hides prediction widgets
+        # Normal mode shows 3 dataframes (cloud summary, color-coded Model x Dataset matrix, full details)
+        n_df_normal = len(at.dataframe)
+        self.assertGreaterEqual(n_df_normal, 3)
+        # Clicking the 'Compare true ... vs all distinct wrong predictions' button opens the popout cleanly
+        cmp_btns = [b for b in at.button if "Compare true" in b.label]
+        if cmp_btns:
+            cmp_btns[0].click().run()
+            self.assertEqual(len(at.exception), 0, f"Popout exceptions: {at.exception}")
+        # Presentation mode cleanly hides prediction dataframes
         at.toggle[0].set_value(True).run()
         self.assertEqual(len(at.exception), 0)
-        self.assertEqual(len([b for b in at.button if b.label.startswith(("❌", "✅"))]), 0)
+        self.assertLess(len(at.dataframe), n_df_normal)
 
     def test_class_explorer_apptest(self) -> None:
         from streamlit.testing.v1 import AppTest

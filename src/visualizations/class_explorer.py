@@ -57,6 +57,65 @@ try:
 except st.errors.StreamlitAPIException:
     pass
 
+CE_CLOUD_OPTIONS: list[tuple[str, str]] = [
+    ("no_threshold", "NoThreshold"),
+    ("thresholded", "Thresholded"),
+    ("thresholded_uniform", "TU"),
+    ("thresholded_probabilistic", "TP"),
+    ("unthresholded_probabilistic", "UP"),
+    ("none", "Molecule Only"),
+]
+CE_CLOUD_KEYS: list[str] = [k for k, _ in CE_CLOUD_OPTIONS]
+CE_CLOUD_LABELS: dict[str, str] = dict(CE_CLOUD_OPTIONS)
+CE_SYNC_WIDGET_KEYS = (
+    "ce_cloud_sidebar",
+    "ce_cloud_sec1",
+    "ce_cloud_sec2",
+    "ce_cloud_sec3",
+    "ce_cloud_dlg",
+)
+
+
+def _ensure_ce_cloud_state() -> str:
+    cur = st.session_state.setdefault("ce_cloud_key", "thresholded")
+    if cur not in CE_CLOUD_LABELS:
+        cur = "thresholded"
+        st.session_state["ce_cloud_key"] = cur
+    st.session_state.setdefault("ce_cloud_sidebar", cur)
+    return cur
+
+
+def _sync_ce_cloud(source_key: str) -> None:
+    val = st.session_state.get(source_key)
+    if val in CE_CLOUD_LABELS:
+        st.session_state["ce_cloud_key"] = val
+        st.session_state["ce_cloud_sidebar"] = val
+
+
+def _dataset_switcher_bar(widget_key: str, label: str = "Active point-cloud dataset (synced everywhere)") -> str:
+    """Render an inline row of dataset buttons that updates the selected dataset across all sections."""
+    cur = _ensure_ce_cloud_state()
+    st.caption(label)
+    cols = st.columns(len(CE_CLOUD_OPTIONS))
+    for col, (ckey, clbl) in zip(cols, CE_CLOUD_OPTIONS):
+        is_active = ckey == cur
+        tip = (
+            f"Switch to {CLOUD_SPEC_BY_KEY[ckey].label} across all sections and popouts"
+            if ckey in CLOUD_SPEC_BY_KEY
+            else "Show chemical structure only (no point cloud) across all sections"
+        )
+        if col.button(
+            clbl,
+            key=f"{widget_key}_{ckey}",
+            type="primary" if is_active else "secondary",
+            width="stretch",
+            help=tip,
+        ):
+            st.session_state["ce_cloud_key"] = ckey
+            st.session_state["ce_cloud_sidebar"] = ckey
+            st.rerun()
+    return st.session_state["ce_cloud_key"]
+
 
 @st.dialog("Class vs. Confused Class — Synchronized 3D Comparison", width="large")
 def open_class_confusion_dialog(
@@ -65,7 +124,6 @@ def open_class_confusion_dialog(
     viewer_options: dict[str, Any],
     misclassified_sample_id: str | None,
     catalog: DatasetCatalog,
-    cloud_key: str,
 ) -> None:
     """Compare two ligand classes at exact 1:1 Å scale (optionally overlaid on a real misclassified cloud)."""
     st.markdown(f"### `{class_a}` (True Class) vs. `{class_b}` (Confused As)")
@@ -74,22 +132,17 @@ def open_class_confusion_dialog(
         "(rotate/zoom/pan either panel) and full **atom hover** (element name & atomic weight)."
     )
 
-    use_cloud = False
+    cloud_key = _dataset_switcher_bar("ce_cloud_dlg", label="Point-cloud dataset (updates everywhere)")
+    use_cloud = cloud_key != "none"
     chosen_cloud: CloudData | None = None
     shape_xyz = (60, 60, 60)
 
-    if misclassified_sample_id is not None:
+    if misclassified_sample_id is not None and use_cloud:
         p = catalog.resolve_path(misclassified_sample_id, cloud_key)
         if p is not None and p.exists():
-            use_cloud = st.checkbox(
-                f"Overlay real misclassified `{class_a}` point cloud (`{misclassified_sample_id}`)",
-                value=True,
-                key="ce_dlg_use_cloud",
-            )
-            if use_cloud:
-                spec = CLOUD_SPEC_BY_KEY[cloud_key]
-                chosen_cloud = get_cloud_cached(str(p), cloud_key, 0.0, 40000 if spec.is_raw else 0)
-                shape_xyz = chosen_cloud.shape_xyz
+            spec = CLOUD_SPEC_BY_KEY[cloud_key]
+            chosen_cloud = get_cloud_cached(str(p), cloud_key, 0.0, 40000 if spec.is_raw else 0)
+            shape_xyz = chosen_cloud.shape_xyz
 
     try:
         if use_cloud and chosen_cloud is not None and misclassified_sample_id is not None:
@@ -201,16 +254,18 @@ def render_class_explorer() -> None:
 
         st.divider()
         st.markdown("#### 2. Instance Gallery")
-        cloud_choices = {spec.label: spec.key for spec in CLOUD_SPECS}
-        cloud_choices["Chemical Structure Only"] = "none"
-        gallery_cloud_key = cloud_choices[
-            st.selectbox(
-                "Point cloud in gallery",
-                list(cloud_choices.keys()),
-                index=1,
-                help="Which point-cloud dataset to show around each real cryo-EM instance in the synchronized gallery.",
-            )
-        ]
+        _ensure_ce_cloud_state()
+        gallery_cloud_key = st.selectbox(
+            "Point cloud (synced everywhere)",
+            options=CE_CLOUD_KEYS,
+            format_func=lambda k: (
+                CLOUD_SPEC_BY_KEY[k].label if k in CLOUD_SPEC_BY_KEY else "Chemical Structure Only"
+            ),
+            key="ce_cloud_sidebar",
+            on_change=_sync_ce_cloud,
+            args=("ce_cloud_sidebar",),
+            help="Which point-cloud dataset to show across all Class Explorer sections and confusion popouts.",
+        )
 
         sort_options = (
             ["Hardest (lowest model accuracy)", "Easiest (highest model accuracy)", "Random sample"]
@@ -286,6 +341,7 @@ def render_class_explorer() -> None:
     # ------------------------------------------------------------------
     if is_rare:
         st.markdown("### 🔬 Class `rare` — Catch-all Infrequent Ligands")
+        gallery_cloud_key = _dataset_switcher_bar("ce_cloud_sec1")
         rare_comp_counts = Counter(catalog.entries[sid]["comp_id"] for sid in class_sids if sid in catalog.entries)
         st.info(
             f"`rare` groups **{len(rare_comp_counts):,}** distinct infrequent PDB ligand codes "
@@ -312,6 +368,7 @@ def render_class_explorer() -> None:
             st.warning(f"Could not fetch CCD ideal 3D structure for `{selected_class}`: {exc}")
 
         st.markdown(f"### 🔬 Class `{selected_class}` — {title_name}")
+        gallery_cloud_key = _dataset_switcher_bar("ce_cloud_sec1")
         c_info, c_3d = st.columns([1.15, 1.85])
         with c_info:
             svg = get_2d_svg_cached(selected_class)
@@ -359,6 +416,7 @@ def render_class_explorer() -> None:
     # ------------------------------------------------------------------
     st.divider()
     st.markdown(f"#### 🧩 Real Cryo-EM Instances of `{selected_class}` (Synchronized 1:1 Ångström Scale)")
+    gallery_cloud_key = _dataset_switcher_bar("ce_cloud_sec2", label="Switch dataset for gallery & all sections")
     if not class_sids:
         st.info(f"No `.npz` instances found for `{selected_class}`.")
     else:
@@ -455,6 +513,7 @@ def render_class_explorer() -> None:
     if not presentation_mode and cls_summary is not None:
         st.divider()
         st.markdown(f"#### 📊 Class `{selected_class}` Performance & Top Confusions (`{pred_objective}`)")
+        _dataset_switcher_bar("ce_cloud_sec3", label="Dataset used in comparison popout & gallery")
         col_perf, col_conf = st.columns([1.35, 1.0])
 
         with col_perf:
@@ -510,7 +569,6 @@ def render_class_explorer() -> None:
                                     viewer_options=viewer_options,
                                     misclassified_sample_id=hard_sid,
                                     catalog=catalog,
-                                    cloud_key=gallery_cloud_key if gallery_cloud_key != "none" else "unthresholded_probabilistic",
                                 )
 
 
