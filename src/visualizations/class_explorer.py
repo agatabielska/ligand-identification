@@ -123,6 +123,10 @@ def _dataset_switcher_bar(widget_key: str, label: str = "Active point-cloud data
     return st.session_state["ce_cloud_key"]
 
 
+def _set_dlg_cloud(state_key: str, ckey: str) -> None:
+    st.session_state[state_key] = ckey
+
+
 @st.dialog("Class vs. Confused Class — Error Example Comparison", width="large")
 def open_class_confusion_dialog(
     class_a: str,
@@ -136,14 +140,14 @@ def open_class_confusion_dialog(
     """Compare true class_a against confused class_b across all real error examples with full stats."""
     top_l, top_r = st.columns([3.0, 1.2])
     top_l.markdown(f"### `{class_a}` (True Class) vs. `{class_b}` (Predicted / Confused As)")
-    top_r.button(
+    if top_r.button(
         f"🔬 Show class `{class_b}`",
         key=f"dlg_show_cls_{class_a}_{class_b}",
-        on_click=_jump_to_class,
-        args=(class_b,),
         width="stretch",
         help=f"Close this popout and open `{class_b}` in the Class Explorer.",
-    )
+    ):
+        st.session_state["_ce_pending_class"] = class_b
+        st.rerun(scope="app")
 
     is_rare_b = class_b.lower() == "rare"
     selected_err: dict[str, Any] | None = None
@@ -199,14 +203,14 @@ def open_class_confusion_dialog(
     st.caption("Point cloud shown in both 3D panels:")
     dcols = st.columns(len(CE_CLOUD_OPTIONS))
     for dcol, (ckey, clbl) in zip(dcols, CE_CLOUD_OPTIONS):
-        if dcol.button(
+        dcol.button(
             clbl,
             key=f"{dlg_cloud_state_key}_btn_{ckey}",
             type="primary" if st.session_state[dlg_cloud_state_key] == ckey else "secondary",
             width="stretch",
-        ):
-            st.session_state[dlg_cloud_state_key] = ckey
-            st.rerun()
+            on_click=_set_dlg_cloud,
+            args=(dlg_cloud_state_key, ckey),
+        )
     cloud_key = st.session_state[dlg_cloud_state_key]
 
     # Handle 'rare' predicted class gracefully (still show real error cloud + let user pick comparison structure)
