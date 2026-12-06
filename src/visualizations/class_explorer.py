@@ -34,6 +34,7 @@ from src.visualizations.data_index import (
 )
 from src.visualizations.predictions_index import PredictionsCatalog, load_predictions_catalog
 from src.visualizations.ui_common import (
+    compute_structure_overlap_metrics,
     element_legend_html as _element_legend_html,
     get_2d_svg_cached,
     get_aligned_ligand,
@@ -44,6 +45,7 @@ from src.visualizations.ui_common import (
     get_predictions_catalog,
     hover_stat_line as _hover_stat_line,
     mol_stats_row as _mol_stats_row,
+    rank_class_exemplars_by_similarity,
 )
 from src.visualizations.viewer_builder import build_viewer_html
 
@@ -250,7 +252,17 @@ def open_class_confusion_dialog(
         )
     cloud_key = st.session_state[dlg_cloud_state_key]
 
-    # Choose predicted-class 3D conformer: CCD ideal OR any real experimental example of class_b!
+    use_cloud = cloud_key != "none" and misclassified_sid is not None
+    chosen_cloud: CloudData | None = None
+    shape_xyz = (60, 60, 60)
+    if use_cloud and misclassified_sid is not None:
+        p = catalog.resolve_path(misclassified_sid, cloud_key)
+        if p is not None and p.exists():
+            spec = CLOUD_SPEC_BY_KEY[cloud_key]
+            chosen_cloud = get_cloud_cached(str(p), cloud_key, 0.0, 40000 if spec.is_raw else 0)
+            shape_xyz = chosen_cloud.shape_xyz
+
+    # Choose predicted-class 3D conformer: CCD ideal OR any real experimental example ranked by 3D shape similarity!
     compare_code_b = class_b
     pred_exemplar_sid: str | None = None
     if is_rare_b:
@@ -278,39 +290,40 @@ def open_class_confusion_dialog(
                 pred_exemplar_sid = rare_pick
                 compare_code_b = catalog.entries[rare_pick]["comp_id"]
     else:
-        # Collect real dataset exemplars of class_b (prefer test set instances first, cap dropdown at 200)
-        test_b = [sid for sid in preds.sample_ids if preds.true_classes.get(sid) == class_b]
-        extra_b = [
-            sid
-            for sid in catalog.sample_ids
-            if catalog.entries[sid]["comp_id"].upper() == class_b.upper() and sid not in set(test_b)
-        ]
-        b_exemplars = (test_b + extra_b)[:200]
+        if chosen_cloud is not None and len(chosen_cloud.coords_xyz) >= 4:
+            ranked_b = rank_class_exemplars_by_similarity(
+                chosen_cloud.coords_xyz, class_b, exclude_sid=misclassified_sid, max_exemplars=120
+            )
+        else:
+            ranked_b = []
+        if ranked_b:
+            b_label_map = {r["sample_id"]: r["label"] for r in ranked_b}
+            b_exemplars = [r["sample_id"] for r in ranked_b]
+        else:
+            test_b = [sid for sid in preds.sample_ids if preds.true_classes.get(sid) == class_b]
+            extra_b = [
+                sid
+                for sid in catalog.sample_ids
+                if catalog.entries[sid]["comp_id"].upper() == class_b.upper() and sid not in set(test_b)
+            ]
+            b_exemplars = (test_b + extra_b)[:120]
+            b_label_map = {sid: f"{sid} (real experimental PDB conformer)" for sid in b_exemplars}
+
         ex_options = ["__CCD_IDEAL__"] + b_exemplars
         ex_choice = st.selectbox(
-            f"Predicted class (`{class_b}`) structure example ({len(b_exemplars):,} real instances available)",
+            f"Predicted class (`{class_b}`) structure example ({len(b_exemplars):,} real instances ranked by 3D shape sim)",
             options=ex_options,
             index=0,
             format_func=lambda v: (
                 f"RCSB CCD ideal 3D conformer ({class_b})"
                 if v == "__CCD_IDEAL__"
-                else f"{v} (real experimental PDB conformer)"
+                else b_label_map.get(v, v)
             ),
-            key=f"dlg_pred_ex_{class_a}_{class_b}",
-            help=f"Compare the misclassified cloud against either the canonical CCD ideal `{class_b}` geometry or any real experimental `{class_b}` conformer from the dataset.",
+            key=f"dlg_pred_ex_{class_a}_{class_b}_{misclassified_sid}",
+            help=f"Compare the misclassified cloud against either the canonical CCD ideal `{class_b}` geometry or any real experimental `{class_b}` conformer ranked by 3D PCA shape similarity.",
         )
         if ex_choice != "__CCD_IDEAL__":
             pred_exemplar_sid = ex_choice
-
-    use_cloud = cloud_key != "none" and misclassified_sid is not None
-    chosen_cloud: CloudData | None = None
-    shape_xyz = (60, 60, 60)
-    if use_cloud and misclassified_sid is not None:
-        p = catalog.resolve_path(misclassified_sid, cloud_key)
-        if p is not None and p.exists():
-            spec = CLOUD_SPEC_BY_KEY[cloud_key]
-            chosen_cloud = get_cloud_cached(str(p), cloud_key, 0.0, 40000 if spec.is_raw else 0)
-            shape_xyz = chosen_cloud.shape_xyz
 
     try:
         # Load right-panel structure (either selected real exemplar or CCD ideal)
@@ -379,8 +392,19 @@ def open_class_confusion_dialog(
                         f"</div>",
                         unsafe_allow_html=True,
                     )
+        s_sim, chamfer_a = compute_structure_overlap_metrics(al_a, al_b)
+        sim_b_str = (
+            f"{s_sim:.0f}% shape · {chamfer_a:.2f} Å Chamfer"
+            if np.isfinite(chamfer_a)
+            else f"{s_sim:.0f}% shape"
+        )
         st.dataframe(
-            pd.DataFrame([_mol_stats_row("True ligand", al_a, sub_a), _mol_stats_row("Predicted", al_b, sub_b)]),
+            pd.DataFrame(
+                [
+                    _mol_stats_row("True ligand", al_a, sub_a, similarity_label="Reference (100%)"),
+                    _mol_stats_row("Predicted", al_b, sub_b, similarity_label=sim_b_str),
+                ]
+            ),
             hide_index=True,
             width="stretch",
         )

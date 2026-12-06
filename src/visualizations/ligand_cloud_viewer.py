@@ -41,6 +41,7 @@ from src.visualizations.data_index import (
 )
 from src.visualizations.desktop_export import build_desktop_bundle_zip
 from src.visualizations.ui_common import (
+    compute_structure_overlap_metrics,
     element_legend_html as _element_legend_html,
     get_2d_svg_cached,
     get_aligned_ligand,
@@ -54,6 +55,7 @@ from src.visualizations.ui_common import (
     hover_span as _hover_span,
     hover_stat_line as _hover_stat_line,
     mol_stats_row as _mol_stats_row,
+    rank_class_exemplars_by_similarity,
 )
 from src.visualizations.viewer_builder import build_viewer_html
 from src.visualizations.xai_index import (
@@ -61,6 +63,7 @@ from src.visualizations.xai_index import (
     METHOD_LABELS,
     METHODS,
     MODEL_DISPLAY_NAMES,
+    assemble_xai_comparison_panels,
     build_ins_del_figure,
     format_flag_chips,
     to_signed_cloud,
@@ -169,6 +172,7 @@ def open_prediction_comparison_dialog(
         dtype=np.float64,
     )
     ref_center = true_heavy.mean(axis=0) if len(true_heavy) else chosen_cloud.coords_xyz.mean(axis=0)
+    ref_shape_pts = chosen_cloud.coords_xyz if len(chosen_cloud.coords_xyz) >= 4 else true_heavy
 
     # Build aligned panel structures
     panel_mols: list[AlignedLigand | None] = [true_aligned]
@@ -176,43 +180,71 @@ def open_prediction_comparison_dialog(
     panel_titles: list[str | None] = [f"True: {true_aligned.structure.comp_id} ({sample_id})"]
     w_true = f"{true_aligned.structure.metadata.formula_weight:.0f} Da · " if true_aligned.structure.metadata.formula_weight else ""
     panel_subtitles: list[str | None] = [f"{w_true}{chosen_cloud.label} ({chosen_cloud.displayed_count:,} pts)"]
-    stats_rows = [_mol_stats_row("True ligand", true_aligned, f"{true_aligned.heavy_in_density_frac*100:.0f}% in raw density")]
+    stats_rows = [
+        _mol_stats_row(
+            "True ligand",
+            true_aligned,
+            f"{true_aligned.heavy_in_density_frac*100:.0f}% in raw density",
+            similarity_label="Reference (100%)",
+        )
+    ]
     svg_items: list[tuple[str, str]] = [(f"True: {true_aligned.structure.comp_id}", true_aligned.structure.comp_id)]
 
     auto_rot = "no auto-rotation" not in source_mode
     use_exemplar = "exemplar" in source_mode
 
-    # If user picked 'Real dataset exemplar', let them choose which real example of the predicted class to compare
-    chosen_primary_exemplar: str | None = None
-    if use_exemplar and compare_codes:
-        primary_c = compare_codes[0]
-        c_exemplars = [
-            sid for sid in catalog.sample_ids if catalog.entries[sid]["comp_id"].upper() == primary_c.upper()
-        ][:200]
-        if c_exemplars:
-            chosen_primary_exemplar = st.selectbox(
-                f"Real `{primary_c}` example ({len(c_exemplars):,} shown)",
-                c_exemplars,
-                index=0,
-                key=f"dlg_lcv_ex_{sample_id}_{primary_c}",
-                help=f"Choose which real experimental `{primary_c}` conformer from the dataset to compare inside this cloud.",
+    # Per-class exact exemplar selector ranked by 3D shape similarity (available for every compared class!)
+    chosen_exemplar_by_code: dict[str, str | None] = {}
+    exemplar_sim_by_code: dict[str, float | None] = {}
+    if compare_codes:
+        ex_cols = st.columns(min(len(compare_codes), 3))
+        for idx_c, code in enumerate(compare_codes):
+            ranked = rank_class_exemplars_by_similarity(
+                ref_shape_pts, code, exclude_sid=sample_id, max_exemplars=120
             )
+            if not ranked:
+                chosen_exemplar_by_code[code] = None
+                exemplar_sim_by_code[code] = None
+                continue
+            label_by_sid = {r["sample_id"]: r["label"] for r in ranked}
+            sim_by_sid = {r["sample_id"]: r["sim_pct"] for r in ranked}
+            options_list = (
+                [r["sample_id"] for r in ranked]
+                if use_exemplar
+                else ["__CCD_IDEAL__"] + [r["sample_id"] for r in ranked]
+            )
+            with ex_cols[idx_c % len(ex_cols)]:
+                pick = st.selectbox(
+                    f"Exact `{code}` instance ({len(ranked)} ranked by 3D shape sim)",
+                    options=options_list,
+                    index=0,
+                    format_func=lambda v, lmap=label_by_sid, c=code: (
+                        f"RCSB CCD ideal ({c})" if v == "__CCD_IDEAL__" else lmap.get(v, v)
+                    ),
+                    key=f"dlg_lcv_ex_{sample_id}_{code}_{idx_c}_{use_exemplar}",
+                    help=(
+                        f"Choose the exact real experimental `{code}` conformer from the dataset, "
+                        "sorted from highest to lowest 3D PCA shape & size similarity against this cloud."
+                    ),
+                )
+            if pick == "__CCD_IDEAL__":
+                chosen_exemplar_by_code[code] = None
+                exemplar_sim_by_code[code] = None
+            else:
+                chosen_exemplar_by_code[code] = pick
+                exemplar_sim_by_code[code] = sim_by_sid.get(pick)
 
     for idx_c, code in enumerate(compare_codes):
         role_lbl = "Predicted" if (idx_c == 0 and not is_rare_pred) else "Compare"
         try:
             struct_obj = None
             src_tag = "CCD ideal"
-            if use_exemplar:
-                ex_id = (
-                    chosen_primary_exemplar
-                    if (idx_c == 0 and chosen_primary_exemplar)
-                    else next((sid for sid in catalog.sample_ids if catalog.entries[sid]["comp_id"].upper() == code.upper()), None)
-                )
-                if ex_id:
-                    ex_e = catalog.entries[ex_id]
-                    struct_obj = get_pdb_structure_cached(ex_id, ex_e["pdb_id"], ex_e["chain"], ex_e["resseq"], ex_e["comp_id"])
-                    src_tag = f"Exemplar {ex_id}"
+            ex_id = chosen_exemplar_by_code.get(code)
+            if ex_id and ex_id in catalog.entries:
+                ex_e = catalog.entries[ex_id]
+                struct_obj = get_pdb_structure_cached(ex_id, ex_e["pdb_id"], ex_e["chain"], ex_e["resseq"], ex_e["comp_id"])
+                ex_sim = exemplar_sim_by_code.get(code)
+                src_tag = f"Exemplar {ex_id}" + (f" · {ex_sim:.0f}% cloud sim" if ex_sim is not None else "")
             if struct_obj is None:
                 struct_obj = get_ccd_structure_cached(code)
             al_pred = orient_structure_to_cloud(
@@ -224,12 +256,25 @@ def open_prediction_comparison_dialog(
             )
             if base_viewer_options.get("show_hydrogens"):
                 al_pred = add_missing_hydrogens(al_pred)
+            s_sim, chamfer_a = compute_structure_overlap_metrics(true_aligned, al_pred)
+            sim_str = (
+                f"{s_sim:.0f}% shape · {chamfer_a:.2f} Å Chamfer"
+                if np.isfinite(chamfer_a)
+                else f"{s_sim:.0f}% shape"
+            )
             panel_mols.append(al_pred)
             panel_clouds.append(chosen_cloud)
             panel_titles.append(f"{role_lbl}: {code} ({src_tag})")
             w_p = f"{al_pred.structure.metadata.formula_weight:.0f} Da · " if al_pred.structure.metadata.formula_weight else ""
-            panel_subtitles.append(f"{w_p}{al_pred.heavy_in_density_frac*100:.0f}% atoms ≤1.2 Å of cloud")
-            stats_rows.append(_mol_stats_row(role_lbl, al_pred, f"{al_pred.heavy_in_density_frac*100:.0f}% ≤1.2 Å"))
+            panel_subtitles.append(f"{w_p}{al_pred.heavy_in_density_frac*100:.0f}% ≤1.2 Å · {s_sim:.0f}% shape sim")
+            stats_rows.append(
+                _mol_stats_row(
+                    role_lbl,
+                    al_pred,
+                    f"{al_pred.heavy_in_density_frac*100:.0f}% ≤1.2 Å",
+                    similarity_label=sim_str,
+                )
+            )
             svg_items.append((f"{role_lbl}: {code}", code))
         except Exception as exc:
             st.warning(f"Could not load 3D structure for `{code}`: {exc}")
@@ -329,6 +374,7 @@ def open_prediction_comparison_dialog(
             "Heavy Atoms": st.column_config.NumberColumn("Heavy Atoms", help="Number of non-hydrogen atoms in the chemical structure."),
             "Max Span (Å)": st.column_config.TextColumn("Max Span (Å)", help="Longest bounding-box dimension of the heavy atoms in Ångströms (1 Å = 0.1 nm)."),
             "Cloud Fit": st.column_config.TextColumn("Cloud Fit", help="Fraction of heavy atoms within 1.2 Å of the displayed point cloud (higher = better geometric fit)."),
+            "3D Similarity": st.column_config.TextColumn("3D Similarity", help="Rotation-invariant 3D PCA shape similarity (%) and symmetric Chamfer heavy-atom overlap distance in Å (lower Å = closer 3D alignment)."),
         },
     )
 
@@ -464,11 +510,16 @@ def render_page() -> None:
 
         only_xai = False
         if xai.has_data:
+            def _on_only_xai_toggle() -> None:
+                if st.session_state.get("lcv_only_xai"):
+                    st.session_state["lcv_xai_on"] = True
+
             only_xai = st.checkbox(
                 f"Only ligands with XAI maps ({len(xai.sample_ids):,})",
                 value=False,
                 key="lcv_only_xai",
-                help="Filter the ligand list to samples that have precomputed signed XAI heatmaps in xai_maps/.",
+                on_change=_on_only_xai_toggle,
+                help="Filter the ligand list to samples with precomputed XAI heatmaps and automatically turn on the XAI heatmap bar above the 3D viewer.",
             )
 
         # Compute filtered candidate list
@@ -702,86 +753,6 @@ def render_page() -> None:
         ]
 
         st.divider()
-        st.markdown("#### 4b. XAI Attribution Overlay")
-        xai_enabled = False
-        xai_model = xai.available_models[0] if xai.available_models else "minkloc"
-        xai_method = "rise"
-        xai_target = "pred"
-        xai_cmap = "bwr"
-        xai_clip_pct = 98.0
-        xai_imp_alpha = True
-
-        sample_has_xai = xai.has_data and (selected_id in xai.sample_id_set)
-        if sample_has_xai:
-            color_by = st.radio(
-                "Color sparse clouds (TU/TP/UP) by",
-                ["Cryo-EM Density", "XAI Attribution (Signed)"],
-                index=0,
-                key="lcv_color_by",
-                help="Overlay precomputed signed perturbation XAI heatmaps (Blue = opposing, Neutral = 0, Red = supporting) on TU/TP/UP clouds.",
-            )
-            xai_enabled = color_by == "XAI Attribution (Signed)"
-            if xai_enabled:
-                avail_m = xai.models_for_sample(selected_id)
-                xai_model = st.selectbox(
-                    "XAI model",
-                    avail_m,
-                    format_func=lambda m: MODEL_DISPLAY_NAMES.get(m, m),
-                    key="lcv_xai_model",
-                )
-                xai_method = st.selectbox(
-                    "XAI method",
-                    list(METHODS),
-                    format_func=lambda m: METHOD_LABELS[m],
-                    key="lcv_xai_method",
-                )
-                # Check whether any dataset for (xai_model, selected_id) has 'true' target (misclassified)
-                has_true_t = any(
-                    "true" in xai.available_targets(xai_model, ds, selected_id)
-                    for ds in ("TU", "TP", "UP")
-                )
-                target_opts = ["pred", "true"] if has_true_t else ["pred"]
-                xai_target = st.radio(
-                    "Explain target margin",
-                    target_opts,
-                    horizontal=True,
-                    format_func=lambda t: "Predicted class" if t == "pred" else "True class (misclassified)",
-                    key="lcv_xai_target",
-                )
-                xai_cmap = DIVERGING_CMAPS[
-                    st.selectbox(
-                        "Diverging palette",
-                        list(DIVERGING_CMAPS.keys()),
-                        index=0,
-                        key="lcv_xai_cmap",
-                    )
-                ]
-                xai_clip_pct = float(
-                    st.slider(
-                        "Symmetric clip percentile",
-                        90,
-                        100,
-                        98,
-                        1,
-                        key="lcv_xai_clip",
-                        help="Robust symmetric ±scale based on percentile(|attribution|) so outlier points do not wash out the heatmap.",
-                    )
-                )
-                xai_imp_alpha = st.checkbox(
-                    "Importance-weighted opacity",
-                    value=True,
-                    key="lcv_xai_imp_alpha",
-                    help="Fades near-zero attribution points so strongly supporting (+) and opposing (−) regions stand out clearly.",
-                )
-        elif xai.has_data:
-            st.caption(
-                f"No XAI maps for `{selected_id}` yet ({len(xai.sample_ids):,} ligands precomputed). "
-                "Check **Only ligands with XAI maps** above or open **🧠 XAI Explorer**."
-            )
-        else:
-            st.caption("No precomputed XAI maps found in `xai_maps/` yet.")
-
-        st.divider()
         st.markdown("#### 5. Canvas & Paths")
         theme_label = st.radio("Canvas background", ["Light (Papers/Slides)", "Dark"], horizontal=True, index=0)
         theme = "dark" if theme_label == "Dark" else "light"
@@ -941,89 +912,319 @@ def render_page() -> None:
     if mismatch_notice and not presentation_mode:
         st.warning(mismatch_notice, icon="⚠️")
 
-    # Assemble panels for Three.js viewer (applying signed XAI maps when active)
-    if is_five_view:
-        panels_list: list[CloudData | None] = [loaded_clouds.get(spec.key) for spec in CLOUD_SPECS]
-        export_name = f"{selected_id}_5views_{cloud_mode}"
-    else:
-        if single_cloud_key == "none":
-            panels_list = [None]
-            export_name = f"{selected_id}_molecule"
-        else:
-            panels_list = [loaded_clouds.get(single_cloud_key)]
-            export_name = f"{selected_id}_{single_cloud_key}_{cloud_mode}"
+    # ------------------------------------------------------------------
+    # Main-Page XAI Attribution & Comparison Bar (right above 3D viewport!)
+    # ------------------------------------------------------------------
+    sample_has_xai = xai.has_data and (selected_id in xai.sample_id_set)
+    xai_enabled = False
+    xai_view_mode = "5-Cloud Overlay (Density + XAI on TU/TP/UP)"
+    xai_model = xai.available_models[0] if xai.available_models else "minkloc"
+    xai_ds = "UP"
+    xai_method = "rise"
+    xai_target = "pred"
+    xai_cmap = "bwr"
+    xai_clip_pct = 98.0
+    xai_imp_alpha = True
+    xai_include_density = False
 
+    if sample_has_xai:
+        if "lcv_xai_on" not in st.session_state:
+            st.session_state["lcv_xai_on"] = bool(only_xai)
+        with st.container(border=True):
+            xt1, xt2, xt3, xt4 = st.columns([1.2, 2.2, 1.3, 1.1])
+            xai_enabled = xt1.toggle(
+                "🧠 Show XAI Heatmaps",
+                key="lcv_xai_on",
+                help="Render signed diverging XAI importance heatmaps (Blue = opposing, Neutral = 0, Red = supporting) directly in the 3D viewport below.",
+            )
+            if xai_enabled:
+                xai_view_mode = xt2.selectbox(
+                    "XAI comparison mode",
+                    [
+                        "Compare All 4 XAI Methods",
+                        "Compare Models",
+                        "Compare Datasets (TU / TP / UP)",
+                        "Predicted vs. True (Misclassified)",
+                        "5-Cloud Overlay (Density + XAI on TU/TP/UP)",
+                    ],
+                    index=0,
+                    key="lcv_xai_view_mode",
+                    help="Switch between comparing all 4 XAI methods side-by-side, comparing models, comparing TU/TP/UP datasets, Predicted vs. True on errors, or overlaying XAI onto the 5-Cloud View.",
+                )
+                xai_cmap = DIVERGING_CMAPS[
+                    xt3.selectbox(
+                        "Palette",
+                        list(DIVERGING_CMAPS.keys()),
+                        index=0,
+                        key="lcv_xai_cmap",
+                    )
+                ]
+                xai_clip_pct = float(
+                    xt4.slider(
+                        "Clip %",
+                        90,
+                        100,
+                        98,
+                        1,
+                        key="lcv_xai_clip",
+                        help="Symmetric ±scale = percentile(|attribution|).",
+                    )
+                )
+
+                avail_m = xai.models_for_sample(selected_id)
+                avail_d = xai.datasets_for_sample(selected_id)
+                r2c1, r2c2, r2c3, r2c4, r2c5 = st.columns([1.2, 1.1, 1.3, 1.2, 1.1])
+
+                if xai_view_mode == "Compare All 4 XAI Methods":
+                    xai_model = r2c1.selectbox(
+                        "Model", avail_m, format_func=lambda m: MODEL_DISPLAY_NAMES.get(m, m), key="lcv_xm_m"
+                    )
+                    ds_for_m = xai.datasets_for_sample(selected_id, model=xai_model)
+                    xai_ds = r2c2.selectbox("Dataset", ds_for_m, index=len(ds_for_m) - 1, key="lcv_xm_d")
+                    avail_t = xai.available_targets(xai_model, xai_ds, selected_id)
+                    xai_target = r2c3.radio(
+                        "Explain target",
+                        avail_t,
+                        horizontal=True,
+                        format_func=lambda t: "Predicted" if t == "pred" else "True class",
+                        key="lcv_xm_t",
+                    )
+                    xai_include_density = r2c4.checkbox("Density ref", value=False, key="lcv_xm_dens")
+                    xai_imp_alpha = r2c5.checkbox("Importance α", value=True, key="lcv_xai_imp_alpha")
+
+                elif xai_view_mode == "Compare Models":
+                    xai_ds = r2c1.selectbox("Dataset", avail_d, index=len(avail_d) - 1, key="lcv_xmod_d")
+                    xai_method = r2c2.selectbox(
+                        "XAI Method", list(METHODS), format_func=lambda m: METHOD_LABELS[m], key="lcv_xmod_meth"
+                    )
+                    m_for_ds = xai.models_for_sample(selected_id, dataset=xai_ds)
+                    has_t = any("true" in xai.available_targets(m, xai_ds, selected_id) for m in m_for_ds)
+                    xai_target = r2c3.radio(
+                        "Explain target",
+                        ["pred", "true"] if has_t else ["pred"],
+                        horizontal=True,
+                        format_func=lambda t: "Predicted" if t == "pred" else "True (if wrong)",
+                        key="lcv_xmod_t",
+                    )
+                    xai_include_density = r2c4.checkbox("Density ref", value=True, key="lcv_xmod_dens")
+                    xai_imp_alpha = r2c5.checkbox("Importance α", value=True, key="lcv_xai_imp_alpha")
+
+                elif xai_view_mode == "Compare Datasets (TU / TP / UP)":
+                    xai_model = r2c1.selectbox(
+                        "Model", avail_m, format_func=lambda m: MODEL_DISPLAY_NAMES.get(m, m), key="lcv_xds_m"
+                    )
+                    xai_method = r2c2.selectbox(
+                        "XAI Method", list(METHODS), format_func=lambda m: METHOD_LABELS[m], key="lcv_xds_meth"
+                    )
+                    ds_for_m = xai.datasets_for_sample(selected_id, model=xai_model)
+                    has_t = any("true" in xai.available_targets(xai_model, d, selected_id) for d in ds_for_m)
+                    xai_target = r2c3.radio(
+                        "Explain target",
+                        ["pred", "true"] if has_t else ["pred"],
+                        horizontal=True,
+                        format_func=lambda t: "Predicted" if t == "pred" else "True (if wrong)",
+                        key="lcv_xds_t",
+                    )
+                    xai_include_density = False
+                    xai_imp_alpha = r2c5.checkbox("Importance α", value=True, key="lcv_xai_imp_alpha")
+
+                elif xai_view_mode == "Predicted vs. True (Misclassified)":
+                    xai_model = r2c1.selectbox(
+                        "Model", avail_m, format_func=lambda m: MODEL_DISPLAY_NAMES.get(m, m), key="lcv_xpt_m"
+                    )
+                    ds_for_m = xai.datasets_for_sample(selected_id, model=xai_model)
+                    mis_ds = [d for d in ds_for_m if "true" in xai.available_targets(xai_model, d, selected_id)]
+                    def_i = ds_for_m.index(mis_ds[0]) if mis_ds else 0
+                    xai_ds = r2c2.selectbox("Dataset", ds_for_m, index=def_i, key="lcv_xpt_d")
+                    xai_method = r2c3.selectbox(
+                        "XAI Method", list(METHODS), format_func=lambda m: METHOD_LABELS[m], key="lcv_xpt_meth"
+                    )
+                    xai_include_density = r2c4.checkbox("Density ref", value=True, key="lcv_xpt_dens")
+                    xai_imp_alpha = r2c5.checkbox("Importance α", value=True, key="lcv_xai_imp_alpha")
+
+                else:  # 5-Cloud Overlay
+                    xai_model = r2c1.selectbox(
+                        "Model", avail_m, format_func=lambda m: MODEL_DISPLAY_NAMES.get(m, m), key="lcv_x5_m"
+                    )
+                    xai_method = r2c2.selectbox(
+                        "XAI Method", list(METHODS), format_func=lambda m: METHOD_LABELS[m], key="lcv_x5_meth"
+                    )
+                    has_t = any(
+                        "true" in xai.available_targets(xai_model, d, selected_id) for d in ("TU", "TP", "UP")
+                    )
+                    xai_target = r2c3.radio(
+                        "Explain target",
+                        ["pred", "true"] if has_t else ["pred"],
+                        horizontal=True,
+                        format_func=lambda t: "Predicted" if t == "pred" else "True (if wrong)",
+                        key="lcv_x5_t",
+                    )
+                    xai_imp_alpha = r2c5.checkbox("Importance α", value=True, key="lcv_xai_imp_alpha")
+            else:
+                xt2.caption(
+                    f"Precomputed signed XAI maps are available for `{selected_id}` across "
+                    f"**{len(xai.models_for_sample(selected_id))} models × {len(xai.datasets_for_sample(selected_id))} datasets × 4 methods**. "
+                    "Toggle **🧠 Show XAI Heatmaps** to inspect or compare them."
+                )
+
+    # Assemble panels for Three.js viewer (multi-panel XAI comparison OR 5-cloud / single view)
     panel_color_modes: list[str | None] = []
     panel_colormaps: list[str | None] = []
     panel_signed_scales: list[float | None] = []
     panel_titles: list[str | None] = []
     panel_subtitles: list[str | None] = []
-    active_xai_rows: list[tuple[str, dict[str, Any], tuple[np.ndarray, np.ndarray] | None]] = []
+    xai_diag_rows: list[dict[str, Any]] = []
+    xai_curves_to_plot: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    xai_primary_row: dict[str, Any] | None = None
+    effective_layout = layout_key
 
-    for idx_p, c_obj in enumerate(panels_list):
-        if not xai_enabled or c_obj is None:
-            panel_color_modes.append("density")
-            panel_colormaps.append(None)
-            panel_signed_scales.append(None)
-            panel_titles.append(None)
-            panel_subtitles.append(None)
-            continue
-
-        spec = CLOUD_SPEC_BY_KEY.get(c_obj.key)
-        ds_code = spec.pred_dataset_code if spec else None
-        if ds_code is None:
-            panel_color_modes.append("density")
-            panel_colormaps.append(None)
-            panel_signed_scales.append(None)
-            panel_titles.append(None)
-            panel_subtitles.append(None)
-            continue
-
-        avail_t = xai.available_targets(xai_model, ds_code, selected_id)
-        eff_target = xai_target if xai_target in avail_t else ("pred" if "pred" in avail_t else None)
-        scores = (
-            xai.get_scores(xai_model, ds_code, selected_id, xai_method, eff_target)
-            if eff_target
-            else None
-        )
-        if scores is not None and len(scores) == c_obj.displayed_count:
-            signed_c, s_scale = to_signed_cloud(c_obj, scores, clip_pct=xai_clip_pct)
-            panels_list[idx_p] = signed_c
-            panel_color_modes.append("diverging")
-            panel_colormaps.append(xai_cmap)
-            panel_signed_scales.append(s_scale)
-            mrow = xai.get_metric_row(xai_model, ds_code, selected_id, xai_method, eff_target)
-            m_lbl = MODEL_DISPLAY_NAMES.get(xai_model, xai_model)
-            panel_titles.append(f"{c_obj.label} — {m_lbl} ({METHOD_LABELS[xai_method]})")
-            if mrow is not None:
-                t_cls = mrow.get("target_class", "")
-                gap = float(mrow.get("ins_del_gap", 0.0))
-                panel_subtitles.append(
-                    f"Target: {t_cls} ({eff_target}) · Ins−Del: {gap:+.2f} · {c_obj.displayed_count:,} pts"
+    if xai_enabled and xai_view_mode != "5-Cloud Overlay (Density + XAI on TU/TP/UP)":
+        panel_specs: list[tuple[str, str, str, str]] = []
+        if xai_view_mode == "Compare All 4 XAI Methods":
+            for m_key in METHODS:
+                panel_specs.append((xai_model, xai_ds, m_key, xai_target))
+        elif xai_view_mode == "Compare Models":
+            for m_name in xai.models_for_sample(selected_id, dataset=xai_ds):
+                t_eff = xai_target if xai_target in xai.available_targets(m_name, xai_ds, selected_id) else "pred"
+                panel_specs.append((m_name, xai_ds, xai_method, t_eff))
+        elif xai_view_mode == "Compare Datasets (TU / TP / UP)":
+            for d_code in xai.datasets_for_sample(selected_id, model=xai_model):
+                t_eff = xai_target if xai_target in xai.available_targets(xai_model, d_code, selected_id) else "pred"
+                panel_specs.append((xai_model, d_code, xai_method, t_eff))
+        else:  # Predicted vs. True (Misclassified)
+            avail_t = xai.available_targets(xai_model, xai_ds, selected_id)
+            if "true" not in avail_t:
+                st.info(
+                    f"`{MODEL_DISPLAY_NAMES.get(xai_model, xai_model)}` classified `{selected_id}` **correctly** on `{xai_ds}` "
+                    "(showing Predicted attribution only; try another Model/Dataset or ligand)."
                 )
-                active_xai_rows.append(
-                    (ds_code, mrow, xai.get_curves(xai_model, ds_code, selected_id, xai_method, eff_target))
-                )
+                panel_specs.append((xai_model, xai_ds, xai_method, "pred"))
             else:
-                panel_subtitles.append(None)
-        else:
-            panel_color_modes.append("density")
-            panel_colormaps.append(None)
-            panel_signed_scales.append(None)
-            panel_titles.append(None)
-            panel_subtitles.append(None)
+                panel_specs.append((xai_model, xai_ds, xai_method, "pred"))
+                panel_specs.append((xai_model, xai_ds, xai_method, "true"))
 
-    if xai_enabled:
-        export_name += f"_xai_{xai_model}_{xai_method}_{xai_target}"
+        assembled = assemble_xai_comparison_panels(
+            xai=xai,
+            loaded_clouds=loaded_clouds,
+            sample_id=selected_id,
+            comp_mode=xai_view_mode,
+            panel_specs=panel_specs,
+            cmap_key=xai_cmap,
+            clip_pct=xai_clip_pct,
+            include_density=xai_include_density,
+        )
+        panels_list = assembled["clouds"]
+        panel_titles = assembled["titles"]
+        panel_subtitles = assembled["subtitles"]
+        panel_color_modes = assembled["color_modes"]
+        panel_colormaps = assembled["colormaps"]
+        panel_signed_scales = assembled["scales"]
+        xai_diag_rows = assembled["diag_rows"]
+        xai_curves_to_plot = assembled["curves"]
+        xai_primary_row = assembled["primary_metric_row"]
+        effective_layout = "strip" if len(panels_list) <= 3 else "grid"
+        export_name = f"{selected_id}_xai_{xai_view_mode.lower().replace(' ', '_')}"
+    else:
+        if is_five_view:
+            panels_list = [loaded_clouds.get(spec.key) for spec in CLOUD_SPECS]
+            export_name = f"{selected_id}_5views_{cloud_mode}"
+        else:
+            if single_cloud_key == "none":
+                panels_list = [None]
+                export_name = f"{selected_id}_molecule"
+            else:
+                panels_list = [loaded_clouds.get(single_cloud_key)]
+                export_name = f"{selected_id}_{single_cloud_key}_{cloud_mode}"
+
+        for idx_p, c_obj in enumerate(panels_list):
+            if not xai_enabled or c_obj is None:
+                panel_color_modes.append("density")
+                panel_colormaps.append(None)
+                panel_signed_scales.append(None)
+                panel_titles.append(None)
+                panel_subtitles.append(None)
+                continue
+
+            spec = CLOUD_SPEC_BY_KEY.get(c_obj.key)
+            ds_code = spec.pred_dataset_code if spec else None
+            if ds_code is None:
+                panel_color_modes.append("density")
+                panel_colormaps.append(None)
+                panel_signed_scales.append(None)
+                panel_titles.append(None)
+                panel_subtitles.append(None)
+                continue
+
+            avail_t = xai.available_targets(xai_model, ds_code, selected_id)
+            eff_target = xai_target if xai_target in avail_t else ("pred" if "pred" in avail_t else None)
+            scores = (
+                xai.get_scores(xai_model, ds_code, selected_id, xai_method, eff_target)
+                if eff_target
+                else None
+            )
+            if scores is not None and len(scores) == c_obj.displayed_count:
+                signed_c, s_scale = to_signed_cloud(c_obj, scores, clip_pct=xai_clip_pct)
+                panels_list[idx_p] = signed_c
+                panel_color_modes.append("diverging")
+                panel_colormaps.append(xai_cmap)
+                panel_signed_scales.append(s_scale)
+                mrow = xai.get_metric_row(xai_model, ds_code, selected_id, xai_method, eff_target)
+                m_lbl = MODEL_DISPLAY_NAMES.get(xai_model, xai_model)
+                p_t = f"{c_obj.label} — {m_lbl} ({METHOD_LABELS[xai_method]})"
+                panel_titles.append(p_t)
+                if mrow is not None:
+                    if xai_primary_row is None:
+                        xai_primary_row = mrow
+                    t_cls = mrow.get("target_class", "")
+                    gap = float(mrow.get("ins_del_gap", 0.0))
+                    panel_subtitles.append(
+                        f"Target: {t_cls} ({eff_target}) · Ins−Del: {gap:+.2f} · {c_obj.displayed_count:,} pts"
+                    )
+                    xai_diag_rows.append(
+                        {
+                            "Panel": ds_code,
+                            "Model": m_lbl,
+                            "Dataset": ds_code,
+                            "Method": METHOD_LABELS[xai_method],
+                            "Target": f"{t_cls} ({eff_target})",
+                            "Pred (Prob)": f"{'✓' if not mrow['is_misclassified'] else '✗'} {mrow['pred_class']} ({float(mrow['pred_prob'])*100:.1f}%)",
+                            "Base Margin": round(float(mrow["baseline_margin"]), 3),
+                            "Ins AUC": round(float(mrow["insertion_auc"]), 3),
+                            "Del AUC": round(float(mrow["deletion_auc"]), 3),
+                            "Ins−Del Gap": round(float(mrow["ins_del_gap"]), 3),
+                            "Surrogate R²": (
+                                round(float(mrow["surrogate_r2"]), 3)
+                                if pd.notna(mrow.get("surrogate_r2")) and str(mrow.get("surrogate_r2")) != ""
+                                else None
+                            ),
+                            "Small": bool(mrow["is_small_cloud"]),
+                            "Flat": bool(mrow["is_flat_attribution"]),
+                            "Default-Pred": bool(mrow["is_default_prediction"]),
+                        }
+                    )
+                    crv = xai.get_curves(xai_model, ds_code, selected_id, xai_method, eff_target)
+                    if crv is not None:
+                        xai_curves_to_plot[f"{ds_code} ({t_cls})"] = crv
+                else:
+                    panel_subtitles.append(None)
+            else:
+                panel_color_modes.append("density")
+                panel_colormaps.append(None)
+                panel_signed_scales.append(None)
+                panel_titles.append(None)
+                panel_subtitles.append(None)
+
+        if xai_enabled:
+            export_name += f"_xai_{xai_model}_{xai_method}_{xai_target}"
 
     dataset_badges = (
         preds.get_dataset_badges(selected_id, objective=pred_objective)
-        if (not presentation_mode and selected_id in preds.sample_id_set)
+        if (not presentation_mode and selected_id in preds.sample_id_set and (not xai_enabled or xai_view_mode.startswith("5-Cloud")))
         else {}
     )
 
     viewer_options: dict[str, Any] = {
-        "layout": layout_key,
+        "layout": effective_layout,
         "theme": theme,
         "chem_rep": chem_rep,
         "carbon_color": carbon_color,
@@ -1058,35 +1259,19 @@ def render_page() -> None:
     )
     components.html(html, height=viewport_height + 10)
 
-    # Compact XAI faithfulness & diagnostic bar when XAI overlay is active
-    if xai_enabled and active_xai_rows:
+    # Faithfulness & Diagnostics card right below 3D viewport when XAI is active
+    if xai_enabled and xai_diag_rows:
         with st.container(border=True):
-            m_lbl = MODEL_DISPLAY_NAMES.get(xai_model, xai_model)
-            st.markdown(
-                f"**🧠 XAI Faithfulness & Diagnostics** — `{m_lbl}` · `{METHOD_LABELS[xai_method]}`"
-            )
-            diag_cols = st.columns(len(active_xai_rows))
-            curves_to_plot: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-            for col_d, (ds_code, mrow, crv) in zip(diag_cols, active_xai_rows):
-                with col_d:
-                    ok_icon = "✓" if not mrow.get("is_misclassified") else "✗"
-                    st.markdown(
-                        f"**{ds_code}**: {ok_icon} Pred `{mrow['pred_class']}` ({float(mrow['pred_prob'])*100:.1f}%) · "
-                        f"Explaining `{mrow['target_class']}` (`{mrow['target_kind']}`)"
-                    )
-                    st.markdown(format_flag_chips(mrow), unsafe_allow_html=True)
-                    k1, k2, k3 = st.columns(3)
-                    k1.metric("Ins AUC", f"{float(mrow['insertion_auc']):.2f}")
-                    k2.metric("Del AUC", f"{float(mrow['deletion_auc']):.2f}")
-                    k3.metric("Ins−Del", f"{float(mrow['ins_del_gap']):+.2f}")
-                    if crv is not None:
-                        curves_to_plot[f"{ds_code} ({mrow['target_class']})"] = crv
-            if curves_to_plot:
+            st.markdown(f"**🧠 XAI Faithfulness & Diagnostics** — `{xai_view_mode}`")
+            if xai_primary_row is not None:
+                st.markdown(format_flag_chips(xai_primary_row), unsafe_allow_html=True)
+            st.dataframe(pd.DataFrame(xai_diag_rows), hide_index=True, width="stretch")
+            if xai_curves_to_plot:
                 with st.expander("Show Deletion & Insertion Logit-Margin Curves", expanded=False):
                     fig = build_ins_del_figure(
-                        curves_to_plot,
-                        title=f"{selected_id} — {m_lbl} · {METHOD_LABELS[xai_method]}",
-                        height=300,
+                        xai_curves_to_plot,
+                        title=f"{selected_id} — {xai_view_mode}",
+                        height=310,
                     )
                     st.plotly_chart(fig, use_container_width=True)
 

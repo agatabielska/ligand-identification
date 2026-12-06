@@ -11,7 +11,7 @@ import pandas as pd
 import plotly.graph_objects as go
 
 from src.visualizations.data_index import CloudData
-from src.xai import DATASETS, METHOD_LABELS, METHODS, MODEL_DISPLAY_NAMES, MODELS
+from src.xai import DATASET_TO_CLOUD_KEY, DATASETS, METHOD_LABELS, METHODS, MODEL_DISPLAY_NAMES, MODELS
 from src.xai.storage import XaiStoreReader
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -300,6 +300,125 @@ def format_flag_chips(metric_row: dict[str, Any]) -> str:
     return '<div style="display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 6px 0;">' + "".join(chips) + "</div>"
 
 
+def assemble_xai_comparison_panels(
+    xai: XaiCatalog,
+    loaded_clouds: dict[str, CloudData],
+    sample_id: str,
+    comp_mode: str,
+    panel_specs: list[tuple[str, str, str, str]],
+    cmap_key: str = "bwr",
+    clip_pct: float = 98.0,
+    include_density: bool = False,
+) -> dict[str, Any]:
+    """Assemble synchronized Three.js panel payloads, Ins/Del curves, and diagnostics table rows.
+
+    Shared by both the main ``Ligand & 5-Cloud Viewer`` page and the dedicated ``XAI Explorer`` page.
+    """
+    clouds_out: list[CloudData | None] = []
+    titles_out: list[str | None] = []
+    subs_out: list[str | None] = []
+    cmodes_out: list[str | None] = []
+    cmaps_out: list[str | None] = []
+    scales_out: list[float | None] = []
+    curves_for_plot: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    diag_rows: list[dict[str, Any]] = []
+    primary_metric_row: dict[str, Any] | None = None
+
+    if include_density and panel_specs:
+        ref_ds = panel_specs[0][1]
+        ref_ckey = DATASET_TO_CLOUD_KEY[ref_ds]
+        if ref_ckey in loaded_clouds:
+            rc = loaded_clouds[ref_ckey]
+            clouds_out.append(rc)
+            titles_out.append(f"Input Density ({ref_ds})")
+            subs_out.append(f"{rc.displayed_count:,} pts · density [{rc.vmin:.2f}, {rc.vmax:.2f}]")
+            cmodes_out.append("density")
+            cmaps_out.append("ice")
+            scales_out.append(None)
+
+    for m_name, ds_code, meth_key, t_kind in panel_specs:
+        ckey = DATASET_TO_CLOUD_KEY[ds_code]
+        base_cloud = loaded_clouds.get(ckey)
+        scores = xai.get_scores(m_name, ds_code, sample_id, meth_key, t_kind)
+        mrow = xai.get_metric_row(m_name, ds_code, sample_id, meth_key, t_kind)
+        crv = xai.get_curves(m_name, ds_code, sample_id, meth_key, t_kind)
+        if base_cloud is None or scores is None or len(scores) != base_cloud.displayed_count:
+            continue
+
+        if primary_metric_row is None and mrow is not None:
+            primary_metric_row = mrow
+
+        signed_c, s_scale = to_signed_cloud(base_cloud, scores, clip_pct=clip_pct)
+        clouds_out.append(signed_c)
+        m_lbl = MODEL_DISPLAY_NAMES.get(m_name, m_name)
+        meth_lbl = METHOD_LABELS[meth_key]
+        t_cls = mrow["target_class"] if mrow else ""
+
+        if "4" in comp_mode and "Method" in comp_mode:
+            p_title = meth_lbl
+            c_lbl = meth_lbl
+        elif "Model" in comp_mode:
+            p_title = f"{m_lbl} ({ds_code})"
+            c_lbl = m_lbl
+        elif "Dataset" in comp_mode:
+            p_title = f"{ds_code} — {m_lbl}"
+            c_lbl = ds_code
+        else:
+            role = "Predicted" if t_kind == "pred" else "True Class"
+            p_title = f"{role}: {t_cls} ({meth_lbl})"
+            c_lbl = f"{role}: {t_cls}"
+
+        titles_out.append(p_title)
+        if mrow is not None:
+            ok_s = "✓" if not mrow.get("is_misclassified") else "✗"
+            subs_out.append(
+                f"{ok_s} Pred {mrow['pred_class']} ({float(mrow['pred_prob'])*100:.0f}%) · "
+                f"Target {t_cls} · Ins−Del {float(mrow['ins_del_gap']):+.2f}"
+            )
+            diag_rows.append(
+                {
+                    "Panel": p_title,
+                    "Model": m_lbl,
+                    "Dataset": ds_code,
+                    "Method": meth_lbl,
+                    "Target": f"{t_cls} ({t_kind})",
+                    "Pred (Prob)": f"{'✓' if not mrow['is_misclassified'] else '✗'} {mrow['pred_class']} ({float(mrow['pred_prob'])*100:.1f}%)",
+                    "Base Margin": round(float(mrow["baseline_margin"]), 3),
+                    "Ins AUC": round(float(mrow["insertion_auc"]), 3),
+                    "Del AUC": round(float(mrow["deletion_auc"]), 3),
+                    "Ins−Del Gap": round(float(mrow["ins_del_gap"]), 3),
+                    "Surrogate R²": (
+                        round(float(mrow["surrogate_r2"]), 3)
+                        if pd.notna(mrow.get("surrogate_r2")) and str(mrow.get("surrogate_r2")) != ""
+                        else None
+                    ),
+                    "Small": bool(mrow["is_small_cloud"]),
+                    "Flat": bool(mrow["is_flat_attribution"]),
+                    "Default-Pred": bool(mrow["is_default_prediction"]),
+                }
+            )
+        else:
+            subs_out.append(None)
+
+        cmodes_out.append("diverging")
+        cmaps_out.append(cmap_key)
+        scales_out.append(s_scale)
+        if crv is not None:
+            curves_for_plot[c_lbl] = crv
+
+    return {
+        "clouds": clouds_out,
+        "titles": titles_out,
+        "subtitles": subs_out,
+        "color_modes": cmodes_out,
+        "colormaps": cmaps_out,
+        "scales": scales_out,
+        "curves": curves_for_plot,
+        "diag_rows": diag_rows,
+        "primary_metric_row": primary_metric_row,
+    }
+
+
 __all__ = [
     "DEFAULT_XAI_DIR",
     "DIVERGING_CMAPS",
@@ -307,6 +426,7 @@ __all__ = [
     "METHODS",
     "MODEL_DISPLAY_NAMES",
     "XaiCatalog",
+    "assemble_xai_comparison_panels",
     "build_ins_del_figure",
     "format_flag_chips",
     "load_xai_catalog",

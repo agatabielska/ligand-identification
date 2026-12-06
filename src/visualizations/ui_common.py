@@ -191,12 +191,17 @@ def element_legend_html(aligned: AlignedLigand, carbon_color: str, show_hydrogen
     )
 
 
-def mol_stats_row(role: str, aligned: AlignedLigand, cloud_fit_label: str) -> dict[str, Any]:
+def mol_stats_row(
+    role: str,
+    aligned: AlignedLigand,
+    cloud_fit_label: str,
+    similarity_label: str | None = None,
+) -> dict[str, Any]:
     s = aligned.structure
     m = s.metadata
     heavy = [c for a, c in zip(s.atoms, aligned.coords_xyz) if a.element.upper() != "H"]
     span = float(max(np.ptp(np.array(heavy), axis=0))) if len(heavy) > 1 else 0.0
-    return {
+    row: dict[str, Any] = {
         "Role": role,
         "Code": s.comp_id,
         "Name": m.name,
@@ -206,3 +211,132 @@ def mol_stats_row(role: str, aligned: AlignedLigand, cloud_fit_label: str) -> di
         "Max Span (Å)": f"{span:.1f} Å",
         "Cloud Fit": cloud_fit_label,
     }
+    if similarity_label is not None:
+        row["3D Similarity"] = similarity_label
+    return row
+
+
+def compute_pca_extents_angstrom(coords_xyz: np.ndarray) -> tuple[float, float, float]:
+    """Compute rotation/translation-invariant sorted 3D PCA principal extents (e1 <= e2 <= e3) in Å."""
+    pts = np.asarray(coords_xyz, dtype=np.float64)
+    if pts.ndim != 2 or len(pts) < 2:
+        return (0.0, 0.0, 0.0)
+    centered = pts - pts.mean(axis=0, keepdims=True)
+    cov = (centered.T @ centered) / max(len(pts) - 1, 1)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    proj = centered @ eigvecs
+    spans = np.sort(np.ptp(proj, axis=0))
+    return (float(spans[0]), float(spans[1]), float(spans[2]))
+
+
+def shape_similarity_pct(
+    ext_a: tuple[float, float, float], ext_b: tuple[float, float, float]
+) -> float:
+    """Smooth 0–100% 3D shape & size similarity from sorted PCA extents."""
+    va = np.asarray(ext_a, dtype=np.float64)
+    vb = np.asarray(ext_b, dtype=np.float64)
+    denom = max(float(np.linalg.norm(va)), float(np.linalg.norm(vb)), 1.0)
+    dist = float(np.linalg.norm(va - vb))
+    return float(100.0 * np.exp(-dist / denom))
+
+
+def compute_structure_overlap_metrics(
+    true_aligned: AlignedLigand,
+    pred_aligned: AlignedLigand,
+) -> tuple[float, float]:
+    """Return ``(shape_sim_pct, chamfer_angstrom)`` between two aligned heavy-atom structures."""
+    from scipy.spatial import cKDTree
+
+    ha = np.array(
+        [c for a, c in zip(true_aligned.structure.atoms, true_aligned.coords_xyz) if a.element.upper() != "H"],
+        dtype=np.float64,
+    )
+    hb = np.array(
+        [c for a, c in zip(pred_aligned.structure.atoms, pred_aligned.coords_xyz) if a.element.upper() != "H"],
+        dtype=np.float64,
+    )
+    if len(ha) == 0 or len(hb) == 0:
+        return 0.0, float("nan")
+    sim = shape_similarity_pct(compute_pca_extents_angstrom(ha), compute_pca_extents_angstrom(hb))
+    da, _ = cKDTree(hb).query(ha)
+    db, _ = cKDTree(ha).query(hb)
+    chamfer = 0.5 * (float(np.mean(da)) + float(np.mean(db)))
+    return sim, chamfer
+
+
+@st.cache_data(max_entries=128, show_spinner=False)
+def _cached_class_exemplar_extents(
+    comp_id: str,
+    max_exemplars: int = 120,
+) -> list[tuple[str, tuple[float, float, float], int]]:
+    """Precompute and cache 3D PCA extents for up to ``max_exemplars`` real instances of ``comp_id``."""
+    from src.visualizations.data_index import VOXEL_SIZE_ANGSTROM
+
+    catalog = get_dataset_catalog()
+    preds = get_predictions_catalog()
+    code_u = comp_id.upper()
+    test_sids = [
+        sid
+        for sid in preds.sample_ids
+        if sid in catalog.entries and catalog.entries[sid]["comp_id"].upper() == code_u
+    ]
+    test_set = set(test_sids)
+    other_sids = [
+        sid
+        for sid in catalog.sample_ids
+        if sid not in test_set and catalog.entries[sid]["comp_id"].upper() == code_u
+    ]
+    pool = (test_sids + other_sids)[:max_exemplars]
+
+    out: list[tuple[str, tuple[float, float, float], int]] = []
+    for sid in pool:
+        p = (
+            catalog.resolve_path(sid, "thresholded_uniform")
+            or catalog.resolve_path(sid, "thresholded_probabilistic")
+            or catalog.resolve_path(sid, "unthresholded_probabilistic")
+        )
+        if p is None or not p.exists():
+            continue
+        try:
+            with np.load(p) as z:
+                if "indices" in z:
+                    idx = z["indices"]
+                    vals = z["values"]
+                    idx = idx[vals > 0]
+                    coords = idx[:, [2, 1, 0]].astype(np.float32) * np.float32(VOXEL_SIZE_ANGSTROM)
+                else:
+                    arr = z[z.files[0]]
+                    idx = np.argwhere(arr > 0)
+                    coords = idx[:, [2, 1, 0]].astype(np.float32) * np.float32(VOXEL_SIZE_ANGSTROM)
+            ext = compute_pca_extents_angstrom(coords)
+            out.append((sid, ext, int(len(coords))))
+        except Exception:
+            continue
+    return out
+
+
+def rank_class_exemplars_by_similarity(
+    ref_coords_xyz: np.ndarray,
+    comp_id: str,
+    exclude_sid: str | None = None,
+    max_exemplars: int = 120,
+) -> list[dict[str, Any]]:
+    """Rank real dataset instances of ``comp_id`` by 3D PCA shape similarity to ``ref_coords_xyz``."""
+    ref_ext = compute_pca_extents_angstrom(ref_coords_xyz)
+    descs = _cached_class_exemplar_extents(comp_id, max_exemplars=max_exemplars)
+    ranked: list[dict[str, Any]] = []
+    for sid, ext, n_pts in descs:
+        if exclude_sid and sid == exclude_sid:
+            continue
+        sim = shape_similarity_pct(ref_ext, ext)
+        ranked.append(
+            {
+                "sample_id": sid,
+                "sim_pct": sim,
+                "extents": ext,
+                "n_pts": n_pts,
+                "label": f"{sid} — {sim:.0f}% 3D shape sim ({ext[2]:.1f}×{ext[1]:.1f}×{ext[0]:.1f} Å)",
+            }
+        )
+    ranked.sort(key=lambda d: (-d["sim_pct"], d["sample_id"]))
+    return ranked

@@ -387,6 +387,26 @@ class TestStreamlitAppEndToEnd(unittest.TestCase):
         self.assertEqual(len(at.exception), 0)
         self.assertLess(len(at.dataframe), n_df_normal)
 
+        # Turn presentation mode off, check 'Only ligands with XAI maps', and verify XAI auto-enables & all comparison modes work
+        at.toggle[0].set_value(False).run()
+        xai_cbs = [cb for cb in at.checkbox if "Only ligands with XAI maps" in cb.label]
+        if xai_cbs:
+            xai_cbs[0].set_value(True).run()
+            self.assertEqual(len(at.exception), 0, f"Only XAI filter exceptions: {at.exception}")
+            self.assertTrue(at.session_state["lcv_xai_on"])
+            for mode_opt in (
+                "Compare Models",
+                "Compare Datasets (TU / TP / UP)",
+                "Predicted vs. True (Misclassified)",
+                "5-Cloud Overlay (Density + XAI on TU/TP/UP)",
+                "Compare All 4 XAI Methods",
+            ):
+                sb = next(s for s in at.selectbox if s.label == "XAI comparison mode")
+                sb.set_value(mode_opt).run()
+                self.assertEqual(
+                    len(at.exception), 0, f"Main-page XAI mode {mode_opt} exceptions: {at.exception}"
+                )
+
     def test_class_explorer_apptest(self) -> None:
         from streamlit.testing.v1 import AppTest
 
