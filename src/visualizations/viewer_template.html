@@ -129,6 +129,9 @@ const COLORMAPS = {
   inferno:  ['#000004','#420a68','#932667','#dd513a','#fca50a','#fcffa4'],
   coolwarm: ['#3b4cc0','#6788ee','#9abbff','#dddcdc','#f7a889','#b40426'],
   slate:    ['#334155','#475569','#64748b','#94a3b8','#cbd5e1','#f1f5f9'],
+  bwr:      ['#1d4ed8','#60a5fa','#e2e8f0','#f87171','#b91c1c'],
+  rdbu_r:   ['#2166ac','#67a9cf','#f1f5f9','#ef8a62','#b2182b'],
+  piyg:     ['#7b3294','#c2a5cf','#f1f5f9','#a6dba0','#008837'],
 };
 
 function hexToRgb01(hex) {
@@ -136,12 +139,17 @@ function hexToRgb01(hex) {
   return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
 }
 
-const activeStops = (COLORMAPS[opts.colormap] || COLORMAPS.ice).map(hexToRgb01);
-function sampleColormap(t, outColor) {
-  const c = Math.max(0, Math.min(1, t)) * (activeStops.length - 1);
-  const i = Math.min(activeStops.length - 2, Math.floor(c));
+const COLORMAP_RGB = {};
+for (const [k, arr] of Object.entries(COLORMAPS)) {
+  COLORMAP_RGB[k] = arr.map(hexToRgb01);
+}
+const activeStops = COLORMAP_RGB[opts.colormap] || COLORMAP_RGB.ice;
+function sampleColormap(t, outColor, stops) {
+  const s = stops || activeStops;
+  const c = Math.max(0, Math.min(1, t)) * (s.length - 1);
+  const i = Math.min(s.length - 2, Math.floor(c));
   const f = c - i;
-  const a = activeStops[i], b = activeStops[i + 1];
+  const a = s[i], b = s[i + 1];
   outColor.setRGB(
     a[0] + (b[0] - a[0]) * f,
     a[1] + (b[1] - a[1]) * f,
@@ -510,6 +518,8 @@ function buildCloudObject(panel) {
   const valsU8 = decodeBase64(panel.vals_b64, Uint8Array);
   const alpha = opts.cloud_opacity ?? 0.55;
   const alphaBoost = Math.max(0.0, Math.min(1.0, opts.alpha_boost ?? opts.noise_visibility ?? 0.0));
+  const isDiverging = panel.color_mode === 'diverging';
+  const panelStops = COLORMAP_RGB[panel.colormap] || (isDiverging ? COLORMAP_RGB.bwr : activeStops);
   const col = new THREE.Color();
 
   if (mode === 'isosurface' && panel.grid_b64) {
@@ -536,7 +546,7 @@ function buildCloudObject(panel) {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(mc.positionArray.slice(0, mc.count * 3), 3));
       geo.setAttribute('normal', new THREE.BufferAttribute(mc.normalArray.slice(0, mc.count * 3), 3));
-      sampleColormap((li + 0.35) / levels.length, col);
+      sampleColormap((li + 0.35) / levels.length, col, panelStops);
       const m = new THREE.Mesh(
         geo,
         new THREE.MeshStandardMaterial({
@@ -585,7 +595,7 @@ function buildCloudObject(panel) {
       pos.set(coords[3 * i] - center.x, coords[3 * i + 1] - center.y, coords[3 * i + 2] - center.z);
       m4.compose(pos, quat, scl);
       inst.setMatrixAt(k, m4);
-      sampleColormap(valsU8[i] / 255.0, col);
+      sampleColormap(valsU8[i] / 255.0, col, panelStops);
       inst.setColorAt(k, col);
     }
     inst.instanceMatrix.needsUpdate = true;
@@ -604,7 +614,7 @@ function buildCloudObject(panel) {
     posArr[3 * i + 2] = coords[3 * i + 2] - center.z;
     const v = valsU8[i] / 255.0;
     valArr[i] = v;
-    sampleColormap(v, col);
+    sampleColormap(v, col, panelStops);
     colArr[3 * i] = col.r;
     colArr[3 * i + 1] = col.g;
     colArr[3 * i + 2] = col.b;
@@ -617,8 +627,10 @@ function buildCloudObject(panel) {
   // Slightly larger default point size for sparse 2000-pt clouds so they read clearly
   const ptScale = panel.is_sparse ? 1.45 : 1.0;
   const ptSize = (opts.point_size ?? 4.5) * ptScale;
-  // Density-weighted alpha helps raw dense clouds stay translucent around the molecule
-  const densAlpha = (opts.density_alpha && !panel.is_sparse) ? 1.0 : (opts.density_alpha ? 0.55 : 0.0);
+  // Density/importance-weighted alpha keeps low-density or near-zero XAI points translucent
+  const densAlpha = isDiverging
+    ? (opts.xai_importance_alpha !== false ? 0.85 : 0.0)
+    : ((opts.density_alpha && !panel.is_sparse) ? 1.0 : (opts.density_alpha ? 0.55 : 0.0));
 
   const shaderMat = new THREE.ShaderMaterial({
     uniforms: {
@@ -626,6 +638,7 @@ function buildCloudObject(panel) {
       uOpacity: { value: alpha },
       uDensAlpha: { value: densAlpha },
       uAlphaBoost: { value: alphaBoost },
+      uDiverging: { value: isDiverging ? 1.0 : 0.0 },
       uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
     },
     vertexShader: `
@@ -649,12 +662,14 @@ function buildCloudObject(panel) {
       uniform float uOpacity;
       uniform float uDensAlpha;
       uniform float uAlphaBoost;
+      uniform float uDiverging;
       void main() {
         vec2 uv = gl_PointCoord - vec2(0.5);
         float r2 = dot(uv, uv);
         if (r2 > 0.25) discard;
         float soft = smoothstep(0.25, 0.14, r2);
-        float curve = pow(clamp(vVal, 0.015, 1.0), 1.45);
+        float mag = mix(vVal, abs(vVal * 2.0 - 1.0), uDiverging);
+        float curve = pow(clamp(mag, 0.03, 1.0), mix(1.45, 1.15, uDiverging));
         float w = mix(1.0, curve, uDensAlpha);
         float a = clamp(uOpacity * w + uAlphaBoost, 0.0, 1.0) * soft;
         if (a < 0.004) discard;
@@ -913,10 +928,55 @@ function drawOverlay(ctx, W, H, scale, tiles) {
     }
   });
 
-  // Compact shared density colorbar (bottom-right)
-  if (panelScenes.some(ps => ps.panel.n > 0)) {
+  // Compact shared colorbar(s) (bottom-right): signed XAI diverging and/or relative density
+  const divPanels = panelScenes.filter(ps => ps.panel.n > 0 && ps.panel.color_mode === 'diverging');
+  const densPanels = panelScenes.filter(ps => ps.panel.n > 0 && ps.panel.color_mode !== 'diverging');
+  let rightCursor = W - 18;
+
+  if (divPanels.length > 0) {
+    const barW = 148, barH = 10;
+    const bx = rightCursor - barW, by = H - 30;
+    ctx.fillStyle = pillBg;
+    ctx.beginPath();
+    ctx.roundRect(bx - 10, by - 18, barW + 20, 40, 6);
+    ctx.fill();
+
+    const divCmapKey = divPanels[0].panel.colormap || 'bwr';
+    const stopsHex = COLORMAPS[divCmapKey] || COLORMAPS.bwr;
+    const grad = ctx.createLinearGradient(bx, 0, bx + barW, 0);
+    stopsHex.forEach((h, i) => grad.addColorStop(i / (stopsHex.length - 1), h));
+    ctx.fillStyle = grad;
+    ctx.fillRect(bx, by, barW, barH);
+    ctx.strokeStyle = borderCol;
+    ctx.strokeRect(bx, by, barW, barH);
+
+    // Zero tick mark at center
+    ctx.strokeStyle = titleCol;
+    ctx.beginPath();
+    ctx.moveTo(bx + barW / 2, by - 1);
+    ctx.lineTo(bx + barW / 2, by + barH + 1);
+    ctx.stroke();
+
+    const sVal = divPanels[0].panel.signed_scale;
+    const sFmt = (sVal != null && isFinite(sVal)) ? sVal.toFixed(sVal >= 10 ? 1 : 2) : '1.0';
+    ctx.fillStyle = subCol;
+    ctx.font = '10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('Signed XAI Attribution', bx + barW / 2, by - 3);
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    ctx.fillText(`-${sFmt} (−)`, bx, by + barH + 2);
+    ctx.textAlign = 'center';
+    ctx.fillText('0', bx + barW / 2, by + barH + 2);
+    ctx.textAlign = 'right';
+    ctx.fillText(`+${sFmt} (+)`, bx + barW, by + barH + 2);
+    rightCursor = bx - 26;
+  }
+
+  if (densPanels.length > 0) {
     const barW = 110, barH = 10;
-    const bx = W - barW - 18, by = H - 30;
+    const bx = rightCursor - barW, by = H - 30;
     ctx.fillStyle = pillBg;
     ctx.beginPath();
     ctx.roundRect(bx - 10, by - 18, barW + 20, 40, 6);

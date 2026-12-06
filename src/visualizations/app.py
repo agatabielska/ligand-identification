@@ -36,6 +36,11 @@ pages = [
         icon="🔬",
     ),
     st.Page(
+        str(VIZ_DIR / "xai_explorer.py"),
+        title="XAI Explorer",
+        icon="🧠",
+    ),
+    st.Page(
         str(VIZ_DIR / "blob_visualization.py"),
         title="Transform Stack Playground",
         icon="⚙️",

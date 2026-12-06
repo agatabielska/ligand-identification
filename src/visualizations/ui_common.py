@@ -31,6 +31,10 @@ from src.visualizations.predictions_index import (
     PredictionsCatalog,
     load_predictions_catalog,
 )
+from src.visualizations.xai_index import (
+    XaiCatalog,
+    load_xai_catalog,
+)
 
 CARBON_HEX = {
     "slate": "#374151",
@@ -73,6 +77,11 @@ def get_dataset_catalog() -> DatasetCatalog:
 @st.cache_resource(show_spinner="Loading model prediction CSVs (min_val_loss)...")
 def get_predictions_catalog(_schema_version: int = 3) -> PredictionsCatalog:
     return load_predictions_catalog(objective_filter="min_val_loss")
+
+
+@st.cache_resource(show_spinner="Loading precomputed XAI maps...")
+def get_xai_catalog(_schema_version: int = 1) -> XaiCatalog:
+    return load_xai_catalog()
 
 
 @st.cache_data(max_entries=128, show_spinner=False)

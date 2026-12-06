@@ -44,6 +44,9 @@ def _encode_panel(
     molecule: AlignedLigand | None = None,
     title_override: str | None = None,
     subtitle_override: str | None = None,
+    color_mode: str = "density",
+    colormap_override: str | None = None,
+    signed_scale: float | None = None,
 ) -> dict[str, Any]:
     if cloud is None:
         entry: dict[str, Any] = {
@@ -74,7 +77,12 @@ def _encode_panel(
         "coords_b64": _b64_array(cloud.coords_xyz.astype(np.float32)),
         "vals_b64": _b64_array(vals_u8),
         "badge": badge,
+        "color_mode": color_mode,
     }
+    if colormap_override:
+        entry["colormap"] = colormap_override
+    if signed_scale is not None:
+        entry["signed_scale"] = float(signed_scale)
     if subtitle_override:
         entry["subtitle"] = subtitle_override
     if molecule is not None:
@@ -86,7 +94,12 @@ def _encode_panel(
         vx_coords = cloud.coords_xyz.astype(np.float64) / grid_step
         sigma = auto_sigma(vx_coords)
         weight = "count" if cloud.density_sampled else "values"
-        grid, origin = splat_to_grid(vx_coords, cloud.values.astype(np.float64), sigma, weight=weight)
+        splat_vals = (
+            np.abs(cloud.values.astype(np.float64))
+            if color_mode == "diverging"
+            else cloud.values.astype(np.float64)
+        )
+        grid, origin = splat_to_grid(vx_coords, splat_vals, sigma, weight=weight)
         gmax = float(grid.max()) or 1.0
         grid_u8 = np.rint(255.0 * grid / gmax).astype(np.uint8)
         entry.update(
@@ -109,6 +122,9 @@ def build_viewer_html(
     panel_molecules: list[AlignedLigand | None] | None = None,
     panel_titles: list[str | None] | None = None,
     panel_subtitles: list[str | None] | None = None,
+    panel_color_modes: list[str | None] | None = None,
+    panel_colormaps: list[str | None] | None = None,
+    panel_signed_scales: list[float | None] | None = None,
 ) -> str:
     """Assemble the complete self-contained HTML page for Streamlit components.html()."""
     cloud_mode = options.get("cloud_mode", "points")
@@ -124,6 +140,21 @@ def build_viewer_html(
         p_mol = panel_molecules[idx] if (panel_molecules and idx < len(panel_molecules)) else None
         p_title = panel_titles[idx] if (panel_titles and idx < len(panel_titles)) else None
         p_sub = panel_subtitles[idx] if (panel_subtitles and idx < len(panel_subtitles)) else None
+        p_cmode = (
+            panel_color_modes[idx]
+            if (panel_color_modes and idx < len(panel_color_modes) and panel_color_modes[idx])
+            else "density"
+        )
+        p_cmap = (
+            panel_colormaps[idx]
+            if (panel_colormaps and idx < len(panel_colormaps))
+            else None
+        )
+        p_scale = (
+            panel_signed_scales[idx]
+            if (panel_signed_scales and idx < len(panel_signed_scales))
+            else None
+        )
         panels_payload.append(
             _encode_panel(
                 c,
@@ -132,6 +163,9 @@ def build_viewer_html(
                 molecule=p_mol,
                 title_override=p_title,
                 subtitle_override=p_sub,
+                color_mode=p_cmode,
+                colormap_override=p_cmap,
+                signed_scale=p_scale,
             )
         )
 

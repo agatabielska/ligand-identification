@@ -50,11 +50,21 @@ from src.visualizations.ui_common import (
     get_mismatched_co_orientation,
     get_pdb_structure_cached,
     get_predictions_catalog,
+    get_xai_catalog,
     hover_span as _hover_span,
     hover_stat_line as _hover_stat_line,
     mol_stats_row as _mol_stats_row,
 )
 from src.visualizations.viewer_builder import build_viewer_html
+from src.visualizations.xai_index import (
+    DIVERGING_CMAPS,
+    METHOD_LABELS,
+    METHODS,
+    MODEL_DISPLAY_NAMES,
+    build_ins_del_figure,
+    format_flag_chips,
+    to_signed_cloud,
+)
 
 try:
     st.set_page_config(
@@ -228,6 +238,51 @@ def open_prediction_comparison_dialog(
     dlg_opts["layout"] = "strip" if len(panel_mols) <= 3 else "grid"
     dlg_opts["presentation_mode"] = True  # Keep popout tile headers clean
 
+    # Optional signed XAI overlay inside True-vs-Predicted popout when available
+    dlg_color_modes: list[str | None] | None = None
+    dlg_colormaps: list[str | None] | None = None
+    dlg_scales: list[float | None] | None = None
+    xai_cat = get_xai_catalog()
+    xai_model_map = {"MinkLoc": "minkloc", "spectral-2k": "spectral", "radialCNN": "radialCNN"}
+    dlg_xai_model = xai_model_map.get(model_name)
+    chosen_ds = CLOUD_SPEC_BY_KEY[chosen_cloud_key].pred_dataset_code if chosen_cloud_key in CLOUD_SPEC_BY_KEY else None
+    if (
+        xai_cat.has_data
+        and dlg_xai_model
+        and chosen_ds
+        and (st_x := xai_cat.get_store(dlg_xai_model, chosen_ds)) is not None
+        and st_x.has_sample(sample_id)
+    ):
+        xc1, xc2, xc3 = st.columns([1.1, 1.3, 1.2])
+        dlg_use_xai = xc1.toggle(
+            "Overlay XAI heatmap",
+            value=False,
+            key=f"dlg_xai_on_{sample_id}_{dlg_xai_model}_{chosen_ds}",
+            help="Color the shared point cloud by signed perturbation XAI attribution instead of density.",
+        )
+        if dlg_use_xai:
+            dlg_method = xc2.selectbox(
+                "XAI method",
+                list(METHODS),
+                format_func=lambda m: METHOD_LABELS[m],
+                key=f"dlg_xai_m_{sample_id}",
+            )
+            avail_t = st_x.available_targets(sample_id)
+            dlg_target = xc3.radio(
+                "Explain target",
+                avail_t,
+                horizontal=True,
+                format_func=lambda t: "Predicted" if t == "pred" else "True class",
+                key=f"dlg_xai_t_{sample_id}",
+            )
+            sc = st_x.get_scores(sample_id, dlg_method, dlg_target)
+            if sc is not None and len(sc) == chosen_cloud.displayed_count:
+                signed_c, s_scale = to_signed_cloud(chosen_cloud, sc, clip_pct=98.0)
+                panel_clouds = [signed_c for _ in panel_clouds]
+                dlg_color_modes = ["diverging"] * len(panel_clouds)
+                dlg_colormaps = ["bwr"] * len(panel_clouds)
+                dlg_scales = [s_scale] * len(panel_clouds)
+
     dlg_html = build_viewer_html(
         aligned=true_aligned,
         clouds=panel_clouds,
@@ -238,6 +293,9 @@ def open_prediction_comparison_dialog(
         panel_molecules=panel_mols,
         panel_titles=panel_titles,
         panel_subtitles=panel_subtitles,
+        panel_color_modes=dlg_color_modes,
+        panel_colormaps=dlg_colormaps,
+        panel_signed_scales=dlg_scales,
     )
     components.html(dlg_html, height=480)
 
@@ -291,6 +349,7 @@ def _style_pred_cell(val: Any) -> str:
 def render_page() -> None:
     catalog = get_dataset_catalog()
     preds = get_predictions_catalog()
+    xai = get_xai_catalog()
 
     if len(catalog) == 0:
         st.error(
@@ -403,8 +462,19 @@ def render_page() -> None:
         if not in_test_scope and catalog.splits:
             split_filter = st.selectbox("Folder split", ["All"] + catalog.splits, index=0)
 
+        only_xai = False
+        if xai.has_data:
+            only_xai = st.checkbox(
+                f"Only ligands with XAI maps ({len(xai.sample_ids):,})",
+                value=False,
+                key="lcv_only_xai",
+                help="Filter the ligand list to samples that have precomputed signed XAI heatmaps in xai_maps/.",
+            )
+
         # Compute filtered candidate list
         candidates = catalog.sample_ids
+        if only_xai:
+            candidates = [s for s in candidates if s in xai.sample_id_set]
         if pred_allowed is not None:
             candidates = [s for s in candidates if s in pred_allowed]
         if comp_filter != "All":
@@ -632,6 +702,86 @@ def render_page() -> None:
         ]
 
         st.divider()
+        st.markdown("#### 4b. XAI Attribution Overlay")
+        xai_enabled = False
+        xai_model = xai.available_models[0] if xai.available_models else "minkloc"
+        xai_method = "rise"
+        xai_target = "pred"
+        xai_cmap = "bwr"
+        xai_clip_pct = 98.0
+        xai_imp_alpha = True
+
+        sample_has_xai = xai.has_data and (selected_id in xai.sample_id_set)
+        if sample_has_xai:
+            color_by = st.radio(
+                "Color sparse clouds (TU/TP/UP) by",
+                ["Cryo-EM Density", "XAI Attribution (Signed)"],
+                index=0,
+                key="lcv_color_by",
+                help="Overlay precomputed signed perturbation XAI heatmaps (Blue = opposing, Neutral = 0, Red = supporting) on TU/TP/UP clouds.",
+            )
+            xai_enabled = color_by == "XAI Attribution (Signed)"
+            if xai_enabled:
+                avail_m = xai.models_for_sample(selected_id)
+                xai_model = st.selectbox(
+                    "XAI model",
+                    avail_m,
+                    format_func=lambda m: MODEL_DISPLAY_NAMES.get(m, m),
+                    key="lcv_xai_model",
+                )
+                xai_method = st.selectbox(
+                    "XAI method",
+                    list(METHODS),
+                    format_func=lambda m: METHOD_LABELS[m],
+                    key="lcv_xai_method",
+                )
+                # Check whether any dataset for (xai_model, selected_id) has 'true' target (misclassified)
+                has_true_t = any(
+                    "true" in xai.available_targets(xai_model, ds, selected_id)
+                    for ds in ("TU", "TP", "UP")
+                )
+                target_opts = ["pred", "true"] if has_true_t else ["pred"]
+                xai_target = st.radio(
+                    "Explain target margin",
+                    target_opts,
+                    horizontal=True,
+                    format_func=lambda t: "Predicted class" if t == "pred" else "True class (misclassified)",
+                    key="lcv_xai_target",
+                )
+                xai_cmap = DIVERGING_CMAPS[
+                    st.selectbox(
+                        "Diverging palette",
+                        list(DIVERGING_CMAPS.keys()),
+                        index=0,
+                        key="lcv_xai_cmap",
+                    )
+                ]
+                xai_clip_pct = float(
+                    st.slider(
+                        "Symmetric clip percentile",
+                        90,
+                        100,
+                        98,
+                        1,
+                        key="lcv_xai_clip",
+                        help="Robust symmetric ±scale based on percentile(|attribution|) so outlier points do not wash out the heatmap.",
+                    )
+                )
+                xai_imp_alpha = st.checkbox(
+                    "Importance-weighted opacity",
+                    value=True,
+                    key="lcv_xai_imp_alpha",
+                    help="Fades near-zero attribution points so strongly supporting (+) and opposing (−) regions stand out clearly.",
+                )
+        elif xai.has_data:
+            st.caption(
+                f"No XAI maps for `{selected_id}` yet ({len(xai.sample_ids):,} ligands precomputed). "
+                "Check **Only ligands with XAI maps** above or open **🧠 XAI Explorer**."
+            )
+        else:
+            st.caption("No precomputed XAI maps found in `xai_maps/` yet.")
+
+        st.divider()
         st.markdown("#### 5. Canvas & Paths")
         theme_label = st.radio("Canvas background", ["Light (Papers/Slides)", "Dark"], horizontal=True, index=0)
         theme = "dark" if theme_label == "Dark" else "light"
@@ -791,7 +941,7 @@ def render_page() -> None:
     if mismatch_notice and not presentation_mode:
         st.warning(mismatch_notice, icon="⚠️")
 
-    # Assemble panels for Three.js viewer
+    # Assemble panels for Three.js viewer (applying signed XAI maps when active)
     if is_five_view:
         panels_list: list[CloudData | None] = [loaded_clouds.get(spec.key) for spec in CLOUD_SPECS]
         export_name = f"{selected_id}_5views_{cloud_mode}"
@@ -802,6 +952,69 @@ def render_page() -> None:
         else:
             panels_list = [loaded_clouds.get(single_cloud_key)]
             export_name = f"{selected_id}_{single_cloud_key}_{cloud_mode}"
+
+    panel_color_modes: list[str | None] = []
+    panel_colormaps: list[str | None] = []
+    panel_signed_scales: list[float | None] = []
+    panel_titles: list[str | None] = []
+    panel_subtitles: list[str | None] = []
+    active_xai_rows: list[tuple[str, dict[str, Any], tuple[np.ndarray, np.ndarray] | None]] = []
+
+    for idx_p, c_obj in enumerate(panels_list):
+        if not xai_enabled or c_obj is None:
+            panel_color_modes.append("density")
+            panel_colormaps.append(None)
+            panel_signed_scales.append(None)
+            panel_titles.append(None)
+            panel_subtitles.append(None)
+            continue
+
+        spec = CLOUD_SPEC_BY_KEY.get(c_obj.key)
+        ds_code = spec.pred_dataset_code if spec else None
+        if ds_code is None:
+            panel_color_modes.append("density")
+            panel_colormaps.append(None)
+            panel_signed_scales.append(None)
+            panel_titles.append(None)
+            panel_subtitles.append(None)
+            continue
+
+        avail_t = xai.available_targets(xai_model, ds_code, selected_id)
+        eff_target = xai_target if xai_target in avail_t else ("pred" if "pred" in avail_t else None)
+        scores = (
+            xai.get_scores(xai_model, ds_code, selected_id, xai_method, eff_target)
+            if eff_target
+            else None
+        )
+        if scores is not None and len(scores) == c_obj.displayed_count:
+            signed_c, s_scale = to_signed_cloud(c_obj, scores, clip_pct=xai_clip_pct)
+            panels_list[idx_p] = signed_c
+            panel_color_modes.append("diverging")
+            panel_colormaps.append(xai_cmap)
+            panel_signed_scales.append(s_scale)
+            mrow = xai.get_metric_row(xai_model, ds_code, selected_id, xai_method, eff_target)
+            m_lbl = MODEL_DISPLAY_NAMES.get(xai_model, xai_model)
+            panel_titles.append(f"{c_obj.label} — {m_lbl} ({METHOD_LABELS[xai_method]})")
+            if mrow is not None:
+                t_cls = mrow.get("target_class", "")
+                gap = float(mrow.get("ins_del_gap", 0.0))
+                panel_subtitles.append(
+                    f"Target: {t_cls} ({eff_target}) · Ins−Del: {gap:+.2f} · {c_obj.displayed_count:,} pts"
+                )
+                active_xai_rows.append(
+                    (ds_code, mrow, xai.get_curves(xai_model, ds_code, selected_id, xai_method, eff_target))
+                )
+            else:
+                panel_subtitles.append(None)
+        else:
+            panel_color_modes.append("density")
+            panel_colormaps.append(None)
+            panel_signed_scales.append(None)
+            panel_titles.append(None)
+            panel_subtitles.append(None)
+
+    if xai_enabled:
+        export_name += f"_xai_{xai_model}_{xai_method}_{xai_target}"
 
     dataset_badges = (
         preds.get_dataset_badges(selected_id, objective=pred_objective)
@@ -822,6 +1035,7 @@ def render_page() -> None:
         "colormap": colormap,
         "cloud_opacity": cloud_opacity,
         "density_alpha": density_alpha,
+        "xai_importance_alpha": xai_imp_alpha,
         "alpha_boost": alpha_boost,
         "point_size": point_size,
         "sphere_radius": sphere_radius,
@@ -836,8 +1050,45 @@ def render_page() -> None:
         height=viewport_height,
         export_filename=export_name,
         dataset_badges=dataset_badges,
+        panel_titles=panel_titles if any(panel_titles) else None,
+        panel_subtitles=panel_subtitles if any(panel_subtitles) else None,
+        panel_color_modes=panel_color_modes if xai_enabled else None,
+        panel_colormaps=panel_colormaps if xai_enabled else None,
+        panel_signed_scales=panel_signed_scales if xai_enabled else None,
     )
     components.html(html, height=viewport_height + 10)
+
+    # Compact XAI faithfulness & diagnostic bar when XAI overlay is active
+    if xai_enabled and active_xai_rows:
+        with st.container(border=True):
+            m_lbl = MODEL_DISPLAY_NAMES.get(xai_model, xai_model)
+            st.markdown(
+                f"**🧠 XAI Faithfulness & Diagnostics** — `{m_lbl}` · `{METHOD_LABELS[xai_method]}`"
+            )
+            diag_cols = st.columns(len(active_xai_rows))
+            curves_to_plot: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            for col_d, (ds_code, mrow, crv) in zip(diag_cols, active_xai_rows):
+                with col_d:
+                    ok_icon = "✓" if not mrow.get("is_misclassified") else "✗"
+                    st.markdown(
+                        f"**{ds_code}**: {ok_icon} Pred `{mrow['pred_class']}` ({float(mrow['pred_prob'])*100:.1f}%) · "
+                        f"Explaining `{mrow['target_class']}` (`{mrow['target_kind']}`)"
+                    )
+                    st.markdown(format_flag_chips(mrow), unsafe_allow_html=True)
+                    k1, k2, k3 = st.columns(3)
+                    k1.metric("Ins AUC", f"{float(mrow['insertion_auc']):.2f}")
+                    k2.metric("Del AUC", f"{float(mrow['deletion_auc']):.2f}")
+                    k3.metric("Ins−Del", f"{float(mrow['ins_del_gap']):+.2f}")
+                    if crv is not None:
+                        curves_to_plot[f"{ds_code} ({mrow['target_class']})"] = crv
+            if curves_to_plot:
+                with st.expander("Show Deletion & Insertion Logit-Margin Curves", expanded=False):
+                    fig = build_ins_del_figure(
+                        curves_to_plot,
+                        title=f"{selected_id} — {m_lbl} · {METHOD_LABELS[xai_method]}",
+                        height=300,
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
 
     # ------------------------------------------------------------------
     # Collapsible 2D Structure, Ligand Metadata & Desktop Export Card
