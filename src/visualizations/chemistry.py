@@ -551,6 +551,83 @@ def fetch_ligand_2d_svg(comp_id: str) -> str | None:
     return None
 
 
+def _select_closest_residue_cif(cif_text: str, target_resseq: str, comp_id: str) -> str:
+    """When a chain has multiple copies of comp_id (e.g. after wwPDB renumbering), keep the closest residue."""
+    cats = parse_mmcif_categories(cif_text)
+    rows = cats.get("_atom_site", [])
+    if not rows:
+        return cif_text
+    comp_u = comp_id.upper()
+    matching = [
+        r
+        for r in rows
+        if r.get("label_comp_id", "").upper() == comp_u or r.get("auth_comp_id", "").upper() == comp_u
+    ]
+    if not matching:
+        return cif_text
+    seq_ids = sorted({r.get("auth_seq_id", "") for r in matching if r.get("auth_seq_id")})
+    if len(seq_ids) <= 1:
+        return cif_text
+
+    # Pick residue number closest to target_resseq (numeric distance when possible)
+    try:
+        t_num = int("".join(ch for ch in target_resseq if ch.isdigit() or ch == "-") or "0")
+        chosen_seq = min(
+            seq_ids,
+            key=lambda s: abs(int("".join(ch for ch in s if ch.isdigit() or ch == "-") or "0") - t_num),
+        )
+    except ValueError:
+        chosen_seq = seq_ids[0]
+
+    # Filter _atom_site rows to only chosen_seq by writing a clean minimal mmCIF with preserved bonds/meta
+    kept = [r for r in matching if r.get("auth_seq_id") == chosen_seq]
+    if not kept:
+        return cif_text
+
+    # Re-emit _atom_site loop with kept rows + original non-_atom_site categories
+    out = ["data_filtered"]
+    for cat_name in ("_chem_comp", "_chem_comp_bond"):
+        cat_rows = cats.get(cat_name, [])
+        if cat_rows:
+            keys = list(cat_rows[0].keys())
+            out.append("loop_")
+            for k in keys:
+                out.append(f"{cat_name}.{k}")
+            for row in cat_rows:
+                vals = []
+                for k in keys:
+                    v = row.get(k, "?")
+                    vals.append(f'"{v}"' if (" " in v or "'" in v) else v)
+                out.append(" ".join(vals))
+    atom_keys = list(kept[0].keys())
+    out.append("loop_")
+    for k in atom_keys:
+        out.append(f"_atom_site.{k}")
+    for row in kept:
+        vals = []
+        for k in atom_keys:
+            v = row.get(k, "?")
+            vals.append(f'"{v}"' if (" " in v or "'" in v) else v)
+        out.append(" ".join(vals))
+    return "\n".join(out) + "\n"
+
+
+def _fetch_superseded_pdb_id(pdb_id: str) -> str | None:
+    """If a PDB entry was obsoleted on RCSB, return its superseding PDB ID if available."""
+    url = f"https://data.rcsb.org/rest/v1/holdings/removed/{urllib.parse.quote(pdb_id.upper())}"
+    txt = _http_get_text(url, timeout=8.0)
+    if not txt:
+        return None
+    try:
+        data = json.loads(txt)
+        repl = data.get("rcsb_repository_holdings_removed", {}).get("id_codes_replaced_by") or []
+        if repl:
+            return str(repl[0]).upper()
+    except Exception:
+        pass
+    return None
+
+
 def fetch_ligand_structure(
     sample_id: str,
     pdb_id: str,
@@ -570,37 +647,60 @@ def fetch_ligand_structure(
 
     if not force_refresh and cif_cache.exists() and meta_cache.exists():
         try:
-            cif_text = cif_cache.read_text(encoding="utf-8")
-            source = json.loads(meta_cache.read_text(encoding="utf-8")).get("source", "rcsb_modelserver_auth")
+            meta_obj = json.loads(meta_cache.read_text(encoding="utf-8"))
+            cached_src = meta_obj.get("source", "rcsb_modelserver_auth")
+            # Re-try once for older cached CCD fallbacks if they haven't been checked with v2 renumbering fallback
+            if cached_src != "rcsb_ccd_ideal" or meta_obj.get("v", 1) >= 2:
+                cif_text = cif_cache.read_text(encoding="utf-8")
+                source = cached_src
         except OSError:
             cif_text = None
 
     if cif_text is None:
-        pdb_l = urllib.parse.quote(pdb_id.lower())
         q_chain = urllib.parse.quote(chain)
         q_seq = urllib.parse.quote(resseq)
         q_comp = urllib.parse.quote(comp_id.upper())
 
-        attempts = [
-            (
-                "rcsb_modelserver_auth",
-                f"https://models.rcsb.org/v1/{pdb_l}/atoms?auth_asym_id={q_chain}&auth_seq_id={q_seq}&label_comp_id={q_comp}&encoding=cif",
-            ),
-            (
-                "rcsb_modelserver_label",
-                f"https://models.rcsb.org/v1/{pdb_l}/atoms?label_asym_id={q_chain}&label_seq_id={q_seq}&label_comp_id={q_comp}&encoding=cif",
-            ),
-            (
-                "rcsb_modelserver_auth_anycomp",
-                f"https://models.rcsb.org/v1/{pdb_l}/atoms?auth_asym_id={q_chain}&auth_seq_id={q_seq}&encoding=cif",
-            ),
-        ]
-        for src_name, url in attempts:
-            candidate = _http_get_text(url, timeout=15.0)
-            if candidate and "_atom_site." in candidate:
-                cif_text = candidate
-                source = src_name
-                break
+        pdb_candidates = [pdb_id.lower()]
+        # Try primary PDB ID first; if empty, check if PDB ID was superseded
+        def _try_pdb(pid: str) -> tuple[str | None, str]:
+            pid_q = urllib.parse.quote(pid)
+            attempts = [
+                (
+                    "rcsb_modelserver_auth",
+                    f"https://models.rcsb.org/v1/{pid_q}/atoms?auth_asym_id={q_chain}&auth_seq_id={q_seq}&label_comp_id={q_comp}&encoding=cif",
+                ),
+                (
+                    "rcsb_modelserver_label",
+                    f"https://models.rcsb.org/v1/{pid_q}/atoms?label_asym_id={q_chain}&label_seq_id={q_seq}&label_comp_id={q_comp}&encoding=cif",
+                ),
+                (
+                    "rcsb_modelserver_auth_anycomp",
+                    f"https://models.rcsb.org/v1/{pid_q}/atoms?auth_asym_id={q_chain}&auth_seq_id={q_seq}&encoding=cif",
+                ),
+                # Handles wwPDB residue-number remediation (e.g., 6RKD chain L ATP 905 -> 304)
+                (
+                    "rcsb_modelserver_chain_comp",
+                    f"https://models.rcsb.org/v1/{pid_q}/atoms?auth_asym_id={q_chain}&label_comp_id={q_comp}&encoding=cif",
+                ),
+                (
+                    "rcsb_modelserver_label_chain_comp",
+                    f"https://models.rcsb.org/v1/{pid_q}/atoms?label_asym_id={q_chain}&label_comp_id={q_comp}&encoding=cif",
+                ),
+            ]
+            for src_name, url in attempts:
+                candidate = _http_get_text(url, timeout=15.0)
+                if candidate and "_atom_site." in candidate:
+                    if src_name in ("rcsb_modelserver_chain_comp", "rcsb_modelserver_label_chain_comp"):
+                        candidate = _select_closest_residue_cif(candidate, resseq, comp_id)
+                    return candidate, src_name
+            return None, ""
+
+        cif_text, source = _try_pdb(pdb_candidates[0])
+        if cif_text is None:
+            superseded = _fetch_superseded_pdb_id(pdb_id)
+            if superseded:
+                cif_text, source = _try_pdb(superseded.lower())
 
         if cif_text is None:
             ccd = fetch_ccd_cif(comp_id)
@@ -614,7 +714,7 @@ def fetch_ligand_structure(
 
         try:
             cif_cache.write_text(cif_text, encoding="utf-8")
-            meta_cache.write_text(json.dumps({"source": source}), encoding="utf-8")
+            meta_cache.write_text(json.dumps({"source": source, "v": 2}), encoding="utf-8")
         except OSError:
             pass
 
@@ -671,6 +771,19 @@ def align_ligand_to_density(
     """
     shape_zyx = tuple(int(s) for s in dense_zyx.shape)
     shape_xyz = np.array([shape_zyx[2], shape_zyx[1], shape_zyx[0]], dtype=np.float64)
+
+    # If the structure fell back to an unoriented CCD ideal conformer, PCA-orient it to the positive density!
+    if structure.source == "rcsb_ccd_ideal":
+        pos_idx = np.argwhere(dense_zyx > 0)
+        if len(pos_idx) > 0:
+            vals = dense_zyx[tuple(pos_idx.T)].astype(np.float32)
+            # Focus PCA on high-density core (top 30% of max) so background noise doesn't skew orientation
+            vmax = float(vals.max())
+            core = vals >= 0.30 * vmax
+            use_idx = pos_idx[core] if np.count_nonzero(core) >= 20 else pos_idx
+            use_vals = vals[core] if np.count_nonzero(core) >= 20 else vals
+            pts_xyz = use_idx[:, [2, 1, 0]].astype(np.float32) * np.float32(voxel_size)
+            return orient_structure_to_cloud(structure, pts_xyz, use_vals, auto_rotate=True)
 
     all_xyz = np.array([[a.x, a.y, a.z] for a in structure.atoms], dtype=np.float64)
     heavy_mask = np.array([a.element.upper() != "H" for a in structure.atoms], dtype=bool)
