@@ -9,8 +9,10 @@ or standalone:
 from __future__ import annotations
 
 import base64
+import html as html_lib
 import random
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ from src.visualizations.chemistry import (
     align_ligand_to_density,
     fetch_ligand_2d_svg,
     fetch_ligand_structure,
+    get_element_info,
 )
 from src.visualizations.data_index import (
     CLOUD_SPEC_BY_KEY,
@@ -103,6 +106,83 @@ def get_2d_svg_cached(comp_id: str) -> str | None:
     return fetch_ligand_2d_svg(comp_id)
 
 
+CARBON_HEX = {
+    "slate": "#374151",
+    "green": "#22c55e",
+    "silver": "#cbd5e1",
+    "cyan": "#06b6d4",
+}
+
+CPK_HEX = {
+    "N": "#2563eb",
+    "O": "#ef4444",
+    "S": "#eab308",
+    "P": "#f97316",
+    "F": "#84cc16",
+    "CL": "#16a34a",
+    "BR": "#991b1b",
+    "I": "#7e22ce",
+    "H": "#f8fafc",
+    "B": "#f472b6",
+    "SI": "#d97706",
+    "SE": "#ea580c",
+    "MG": "#10b981",
+    "CA": "#22c55e",
+    "ZN": "#6366f1",
+    "FE": "#c2410c",
+    "MN": "#a855f7",
+    "CU": "#b45309",
+    "NI": "#14b8a6",
+    "CO": "#ec4899",
+    "NA": "#8b5cf6",
+    "K": "#7c3aed",
+}
+
+
+def _hover_span(inner_html: str, tooltip: str) -> str:
+    safe_tip = html_lib.escape(tooltip, quote=True)
+    return (
+        f'<span title="{safe_tip}" '
+        f'style="cursor:help;border-bottom:1px dotted rgba(100,116,139,0.65);padding-bottom:1px;">'
+        f"{inner_html}</span>"
+    )
+
+
+def _hover_stat_line(label: str, value_html: str, tooltip: str) -> str:
+    return f'<div style="margin:3px 0;font-size:0.92rem;">{_hover_span(f"<b>{html_lib.escape(label)}:</b>", tooltip)} {value_html}</div>'
+
+
+def _element_legend_html(aligned: AlignedLigand, carbon_color: str, show_hydrogens: bool) -> str:
+    counts = Counter(
+        a.element.upper() for a in aligned.structure.atoms if (a.element.upper() != "H" or show_hydrogens)
+    )
+    if not counts:
+        return ""
+    chips = []
+    for sym, cnt in counts.most_common():
+        name, z_num, weight = get_element_info(sym)
+        col = CARBON_HEX.get(carbon_color, "#374151") if sym == "C" else CPK_HEX.get(sym, "#94a3b8")
+        w_str = f"{weight} Da" if weight is not None else "n/a"
+        z_str = f"atomic #{z_num}" if z_num is not None else ""
+        tip = f"{name} ({sym}): {cnt} atom(s) in this ligand · Atomic weight: {w_str} (g/mol){' · ' + z_str if z_str else ''}"
+        safe_tip = html_lib.escape(tip, quote=True)
+        chips.append(
+            f'<span title="{safe_tip}" style="display:inline-flex;align-items:center;gap:5px;'
+            f'cursor:help;padding:2px 8px;border-radius:999px;font-size:11.5px;'
+            f'background:rgba(148,163,184,0.14);border:1px solid rgba(148,163,184,0.32);">'
+            f'<span style="width:9px;height:9px;border-radius:50%;background:{col};'
+            f'border:1px solid rgba(0,0,0,0.25);display:inline-block;"></span>'
+            f"<b>{html_lib.escape(name)}</b> ({html_lib.escape(sym)}) ×{cnt} · {w_str}</span>"
+        )
+    return (
+        '<div style="margin-top:8px;">'
+        f'<div style="font-size:11.5px;color:#64748b;margin-bottom:4px;">'
+        f'{_hover_span("Elements in this molecule (hover any atom in 3D or chip below)", "Color key for the 3D chemical structure. Atomic weight is given in Daltons (Da = g/mol).")}</div>'
+        f'<div style="display:flex;flex-wrap:wrap;gap:6px;">{"".join(chips)}</div>'
+        "</div>"
+    )
+
+
 def _style_pred_cell(val: Any) -> str:
     s = str(val)
     if s.startswith("✓"):
@@ -147,12 +227,18 @@ def render_page() -> None:
             if has_preds
             else [f"All Ligands ({len(catalog):,})"]
         )
-        scope = st.radio("Dataset scope", scope_options, index=0)
+        scope = st.radio(
+            "Dataset scope",
+            scope_options,
+            index=0,
+            help="Evaluated Test Set focuses on the 13,172 held-out ligands with model predictions in checkpoint_predictions/. All Ligands browses all 66,557 blobs.",
+        )
         in_test_scope = has_preds and scope.startswith("Evaluated Test Set")
 
         search_q = st.text_input(
             "Search filename / PDB / ligand",
             placeholder="e.g. 7R46, ATP, 3JD4_D_603_NAI",
+            help="Matches any part of the ligand filename (<PDB>_<Chain>_<Res>_<Code>) or its mapped class name.",
         ).strip()
 
         # Model/Dataset disagreement filters (Test Set only, hidden in Presentation Mode)
@@ -167,6 +253,7 @@ def render_page() -> None:
                         preds.available_objectives,
                         horizontal=True,
                         key="pred_objective",
+                        help="val_acc: checkpoints tuned for highest validation accuracy. min_val_loss: checkpoints tuned for lowest validation cross-entropy loss.",
                     )
                     preset_map = {
                         "All evaluated test ligands": "all",
@@ -181,6 +268,7 @@ def render_page() -> None:
                         "Outcome filter",
                         list(preset_map.keys()),
                         index=0,
+                        help="Filter test ligands by how models performed across datasets (e.g., find ligands misclassified on TU/TP but solved on UP).",
                     )
                     preset_key = preset_map[preset_label]
 
@@ -212,9 +300,19 @@ def render_page() -> None:
         # Metadata filters
         fc1, fc2 = st.columns(2)
         with fc1:
-            comp_filter = st.selectbox("Ligand code", ["All"] + catalog.comp_ids, index=0)
+            comp_filter = st.selectbox(
+                "Ligand code",
+                ["All"] + catalog.comp_ids,
+                index=0,
+                help="3-letter PDB Chemical Component Dictionary code of the exact chemical compound (e.g. ATP, NAG, LMT).",
+            )
         with fc2:
-            class_filter = st.selectbox("Mapped class", ["All"] + catalog.mapped_classes, index=0)
+            class_filter = st.selectbox(
+                "Mapped class",
+                ["All"] + catalog.mapped_classes,
+                index=0,
+                help="Training/evaluation class label after grouping chemically similar ligands into '-like' clusters (or 'rare').",
+            )
 
         split_filter = "All"
         if not in_test_scope and catalog.splits:
@@ -324,14 +422,28 @@ def render_page() -> None:
             "Space-filling (VdW)": "vdw",
             "Wireframe": "wireframe",
         }
-        chem_rep = chem_rep_map[st.selectbox("Representation", list(chem_rep_map.keys()), index=0)]
+        chem_rep = chem_rep_map[
+            st.selectbox(
+                "Representation",
+                list(chem_rep_map.keys()),
+                index=0,
+                help="Ball & Stick: spheres at atoms + single/double/triple/aromatic bonds. Sticks: uniform cylinders. Space-filling: full Van der Waals atomic sizes. Wireframe: thin lines.",
+            )
+        ]
         carbon_map = {
             "Dark Slate": "slate",
             "PyMOL Green": "green",
             "Light Silver": "silver",
             "Cyan": "cyan",
         }
-        carbon_color = carbon_map[st.selectbox("Carbon color", list(carbon_map.keys()), index=0)]
+        carbon_color = carbon_map[
+            st.selectbox(
+                "Carbon color",
+                list(carbon_map.keys()),
+                index=0,
+                help="Color used for Carbon (C) atoms. Other elements follow standard CPK chemistry colors (O=red, N=blue, S=yellow, P=orange).",
+            )
+        ]
         c_t1, c_t2 = st.columns(2)
         show_molecule = c_t1.checkbox("Show molecule", value=True)
         show_labels = c_t2.checkbox("Atom labels", value=False)
@@ -346,7 +458,14 @@ def render_page() -> None:
             "Lit Spheres": "spheres",
             "Smoothed Isosurface": "isosurface",
         }
-        cloud_mode = cloud_mode_map[st.radio("Cloud rendering", list(cloud_mode_map.keys()), index=0)]
+        cloud_mode = cloud_mode_map[
+            st.radio(
+                "Cloud rendering",
+                list(cloud_mode_map.keys()),
+                index=0,
+                help="Points: fast GPU circles (best for 100k+ raw voxels). Lit Spheres: 3D shaded spheres. Smoothed Isosurface: ChimeraX-style nested density contours.",
+            )
+        ]
 
         cmap_map = {
             "Ice / Cyan": "ice",
@@ -357,8 +476,22 @@ def render_page() -> None:
             "Coolwarm": "coolwarm",
             "Slate / Gray": "slate",
         }
-        colormap = cmap_map[st.selectbox("Density colormap", list(cmap_map.keys()), index=0)]
-        cloud_opacity = st.slider("Cloud opacity", 0.05, 1.0, 0.65, 0.05)
+        colormap = cmap_map[
+            st.selectbox(
+                "Density colormap",
+                list(cmap_map.keys()),
+                index=0,
+                help="Color palette mapping low-to-high cryo-EM density values across the point cloud.",
+            )
+        ]
+        cloud_opacity = st.slider(
+            "Cloud opacity",
+            0.05,
+            1.0,
+            0.65,
+            0.05,
+            help="Overall transparency of the point cloud background (lower makes the chemical structure inside easier to see).",
+        )
         density_alpha = st.checkbox(
             "Density-weighted opacity",
             value=True,
@@ -433,15 +566,30 @@ def render_page() -> None:
 
     shape_xyz = next(iter(loaded_clouds.values())).shape_xyz if loaded_clouds else (60, 60, 60)
 
-    # Header bar
+    # Header bar with hover tooltips on every metadata badge
     chem_title = aligned.structure.metadata.name if aligned else comp_id
     st.markdown(f"### `{selected_id}` — {chem_title}")
-    meta_bits = [
-        f"**PDB**: [{pdb_id}](https://www.rcsb.org/structure/{pdb_id})",
-        f"**Chain**: `{chain}`",
-        f"**Res**: `{resseq}`",
-        f"**Ligand**: [{comp_id}](https://www.rcsb.org/ligand/{comp_id})",
-        f"**Class**: `{mapped_class}`",
+    meta_html_bits = [
+        _hover_span(
+            f'<b>PDB:</b> <a href="https://www.rcsb.org/structure/{html_lib.escape(pdb_id)}" target="_blank">{html_lib.escape(pdb_id)}</a>',
+            "4-character Protein Data Bank (PDB) entry ID of the cryo-EM structure containing this ligand. Click to open on RCSB.org.",
+        ),
+        _hover_span(
+            f"<b>Chain:</b> <code>{html_lib.escape(chain)}</code>",
+            "Chain identifier within the PDB structure where this ligand is bound.",
+        ),
+        _hover_span(
+            f"<b>Res:</b> <code>{html_lib.escape(resseq)}</code>",
+            "Residue sequence number identifying this specific ligand copy inside the chain.",
+        ),
+        _hover_span(
+            f'<b>Ligand:</b> <a href="https://www.rcsb.org/ligand/{html_lib.escape(comp_id)}" target="_blank">{html_lib.escape(comp_id)}</a>',
+            "3-letter Chemical Component Dictionary (CCD) code of this exact chemical molecule. Click to view on RCSB.org.",
+        ),
+        _hover_span(
+            f"<b>Class:</b> <code>{html_lib.escape(mapped_class)}</code>",
+            "Target class label used in ML training/evaluation (similar ligands are grouped into '-like' clusters; infrequent ones into 'rare').",
+        ),
     ]
     if aligned is not None:
         shift_ang = tuple(round(v * VOXEL_SIZE_ANGSTROM, 2) for v in aligned.xcorr_shift_voxels_zyx[::-1])
@@ -451,11 +599,24 @@ def render_page() -> None:
             "rcsb_modelserver_auth_anycomp": "RCSB PDB (experimental)",
             "rcsb_ccd_ideal": "RCSB CCD (ideal fallback)",
         }.get(aligned.structure.source, aligned.structure.source)
-        meta_bits.append(f"**Structure**: {src_pretty}")
-        meta_bits.append(
-            f"**Auto-alignment**: {aligned.heavy_in_density_frac*100:.0f}% atoms in density (Δ={shift_ang} Å)"
+        meta_html_bits.append(
+            _hover_span(
+                f"<b>Structure:</b> {html_lib.escape(src_pretty)}",
+                "Origin of the 3D atomic coordinates and covalent bonds. 'RCSB PDB (experimental)' means the exact 3D conformer from this cryo-EM entry.",
+            )
         )
-    st.caption("  ·  ".join(meta_bits))
+        meta_html_bits.append(
+            _hover_span(
+                f"<b>Auto-alignment:</b> {aligned.heavy_in_density_frac*100:.0f}% atoms in density (Δ={shift_ang} Å)",
+                "Share of heavy (non-hydrogen) atoms falling inside positive NoThresholdBlobs density after automatic 0.2 Å/voxel alignment and 3D FFT cross-correlation shift Δ (1 Å = 0.1 nm).",
+            )
+        )
+    st.markdown(
+        '<div style="font-size:0.86rem;color:#475569;margin-top:-6px;margin-bottom:8px;line-height:1.8;">'
+        + " &nbsp;·&nbsp; ".join(meta_html_bits)
+        + "</div>",
+        unsafe_allow_html=True,
+    )
 
     if chem_error:
         st.warning(f"Chemical structure could not be fetched ({chem_error}). Showing point clouds only.")
@@ -528,25 +689,61 @@ def render_page() -> None:
                 st.info(f"2D diagram unavailable for `{comp_id}`.")
 
         with col_info:
+            info_lines = []
             if aligned is not None:
                 m = aligned.structure.metadata
                 heavy_n = sum(1 for a in aligned.structure.atoms if a.element != "H")
-                st.markdown(f"**Name:** {m.name}")
-                if m.formula:
-                    st.markdown(f"**Formula:** `{m.formula}`")
-                if m.formula_weight:
-                    st.markdown(f"**Molecular weight:** {m.formula_weight:.2f} Da")
-                st.markdown(
-                    f"**Geometry:** {len(aligned.structure.atoms)} atoms ({heavy_n} heavy), "
-                    f"{len(aligned.structure.bonds)} bonds (`{aligned.structure.bonds_source}`)"
+                info_lines.append(
+                    _hover_stat_line(
+                        "Name",
+                        html_lib.escape(m.name),
+                        "Official IUPAC / PDB Chemical Component Dictionary name of this molecule.",
+                    )
                 )
-            st.markdown(
-                f"**Voxel grid:** `{shape_xyz[0]} × {shape_xyz[1]} × {shape_xyz[2]}` voxels "
-                f"(`{shape_xyz[0]*VOXEL_SIZE_ANGSTROM:.1f} × {shape_xyz[1]*VOXEL_SIZE_ANGSTROM:.1f} × "
-                f"{shape_xyz[2]*VOXEL_SIZE_ANGSTROM:.1f}` Å at 0.2 Å/voxel)"
+                if m.formula:
+                    info_lines.append(
+                        _hover_stat_line(
+                            "Formula",
+                            f"<code>{html_lib.escape(m.formula)}</code>",
+                            "Molecular formula listing the count of each chemical element in the ligand (e.g. C10 H16 N5 O13 P3).",
+                        )
+                    )
+                if m.formula_weight:
+                    info_lines.append(
+                        _hover_stat_line(
+                            "Molecular weight",
+                            f"{m.formula_weight:.2f} Da",
+                            "Total mass of one molecule in Daltons (Da, equivalent to g/mol). 1 Da is roughly the mass of one hydrogen atom.",
+                        )
+                    )
+                info_lines.append(
+                    _hover_stat_line(
+                        "Geometry",
+                        f"{len(aligned.structure.atoms)} atoms ({heavy_n} heavy), "
+                        f"{len(aligned.structure.bonds)} bonds (<code>{html_lib.escape(aligned.structure.bonds_source)}</code>)",
+                        "Total atoms present in the PDB entry, count of non-hydrogen (heavy) atoms, and covalent bonds connecting them. 'chem_comp_bond' uses exact RCSB bond orders (single/double/triple/aromatic).",
+                    )
+                )
+            info_lines.append(
+                _hover_stat_line(
+                    "Voxel grid",
+                    f"<code>{shape_xyz[0]} × {shape_xyz[1]} × {shape_xyz[2]}</code> voxels "
+                    f"(<code>{shape_xyz[0]*VOXEL_SIZE_ANGSTROM:.1f} × {shape_xyz[1]*VOXEL_SIZE_ANGSTROM:.1f} × "
+                    f"{shape_xyz[2]*VOXEL_SIZE_ANGSTROM:.1f}</code> Å at 0.2 Å/voxel)",
+                    "3D bounding grid dimensions of the extracted cryo-EM density cutout, in voxels and physical Ångströms (1 Å = 0.1 nm; each voxel is a 0.2 Å cube).",
+                )
             )
             in_eval = "✅ In evaluated test set (13,172)" if selected_id in preds.sample_id_set else "Not in CSV test set"
-            st.markdown(f"**Evaluation status:** {in_eval}  ·  **Ajurga split:** `{entry['split'] or 'n/a'}`")
+            info_lines.append(
+                _hover_stat_line(
+                    "Evaluation status",
+                    f"{in_eval} &nbsp;·&nbsp; <b>Ajurga split:</b> <code>{html_lib.escape(entry['split'] or 'n/a')}</code>",
+                    "Shows whether this ligand is part of the 13,172-ligand held-out test set in checkpoint_predictions/, and which subdirectory (train/val/test) holds it in ajurga's preprocessed folders.",
+                )
+            )
+            st.markdown("".join(info_lines), unsafe_allow_html=True)
+            if aligned is not None:
+                st.markdown(_element_legend_html(aligned, carbon_color, show_hydrogens), unsafe_allow_html=True)
 
         with col_clouds:
             cloud_summary = []
@@ -562,7 +759,29 @@ def render_page() -> None:
                         }
                     )
             if cloud_summary:
-                st.dataframe(pd.DataFrame(cloud_summary), hide_index=True, width="stretch")
+                st.dataframe(
+                    pd.DataFrame(cloud_summary),
+                    hide_index=True,
+                    width="stretch",
+                    column_config={
+                        "Point Cloud": st.column_config.TextColumn(
+                            "Point Cloud",
+                            help="Name of the cryo-EM density dataset variant (raw dense grids vs. 2,000-point preprocessed clouds).",
+                        ),
+                        "Total Pts": st.column_config.TextColumn(
+                            "Total Pts",
+                            help="Total number of positive (non-zero) voxels/points stored in this .npz file before display thinning.",
+                        ),
+                        "Displayed": st.column_config.TextColumn(
+                            "Displayed",
+                            help="Number of points currently rendered in the 3D viewport after applying the Display floor and Raw cloud display cap.",
+                        ),
+                        "Density Range": st.column_config.TextColumn(
+                            "Density Range",
+                            help="Minimum and maximum positive cryo-EM density values among the displayed points (higher = stronger signal).",
+                        ),
+                    },
+                )
 
             if aligned is not None:
                 if st.button("📦 Prepare PyMOL / ChimeraX Bundle (.zip)", width="stretch"):
@@ -589,13 +808,76 @@ def render_page() -> None:
         )
         mat = preds.get_sample_matrix(selected_id, objective=pred_objective)
         if not mat.empty:
-            st.dataframe(mat.style.map(_style_pred_cell), width="stretch")
+            mat_display = mat.reset_index()
+            ds_cols = [c for c in mat_display.columns if c != "Model"]
+            st.dataframe(
+                mat_display.style.map(_style_pred_cell, subset=ds_cols),
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "Model": st.column_config.TextColumn(
+                        "Model",
+                        help="3D neural network architecture evaluated on the held-out test set (MinkLoc, radialCNN, or spectral networks with 2k–25k points).",
+                    ),
+                    "TU": st.column_config.TextColumn(
+                        "TU",
+                        help="Thresholded Uniform (2,000 pts): thresholded blob sampled on a uniform 3D grid. Cell format: ✓/✗ Predicted (Model confidence %, #Rank of true class).",
+                    ),
+                    "TP": st.column_config.TextColumn(
+                        "TP",
+                        help="Thresholded Probabilistic (2,000 pts): thresholded blob sampled with probability proportional to density. Cell format: ✓/✗ Predicted (Model confidence %, #Rank of true class).",
+                    ),
+                    "UP": st.column_config.TextColumn(
+                        "UP",
+                        help="Unthresholded Probabilistic (2,000 pts): full unthresholded blob sampled with probability proportional to density. Cell format: ✓/✗ Predicted (Model confidence %, #Rank of true class).",
+                    ),
+                },
+            )
 
         with st.expander("Full prediction details (all objectives & models)"):
             full_df = preds.get_sample_rows(selected_id, objective=None)
             if not full_df.empty:
                 full_df["Certainty"] = (full_df["Certainty"] * 100.0).map(lambda x: f"{x:.1f}%")
-                st.dataframe(full_df, hide_index=True, width="stretch")
+                st.dataframe(
+                    full_df,
+                    hide_index=True,
+                    width="stretch",
+                    column_config={
+                        "Model": st.column_config.TextColumn(
+                            "Model",
+                            help="3D neural network architecture name (MinkLoc, radialCNN, spectral-2k/4k/10k/25k).",
+                        ),
+                        "Dataset": st.column_config.TextColumn(
+                            "Dataset",
+                            help="Point-cloud preprocessing variant: TU (Thresholded Uniform), TP (Thresholded Probabilistic), or UP (Unthresholded Probabilistic).",
+                        ),
+                        "Objective": st.column_config.TextColumn(
+                            "Objective",
+                            help="Validation metric used to select the checkpoint: val_acc (best validation accuracy) or min_val_loss (lowest validation cross-entropy loss).",
+                        ),
+                        "True Class": st.column_config.TextColumn(
+                            "True Class",
+                            help="Ground-truth ligand class label from the test set (after ligand_mapping.csv cluster grouping).",
+                        ),
+                        "Predicted": st.column_config.TextColumn(
+                            "Predicted",
+                            help="Top-1 ligand class predicted by this model.",
+                        ),
+                        "Correct": st.column_config.CheckboxColumn(
+                            "Correct",
+                            help="Checked if the model's top-1 Predicted class matches the True Class.",
+                        ),
+                        "Certainty": st.column_config.TextColumn(
+                            "Certainty",
+                            help="Model's predicted softmax probability (confidence, 0–100%) for its top-1 Predicted class.",
+                        ),
+                        "True Rank": st.column_config.NumberColumn(
+                            "True Rank",
+                            help="1-based position of the True Class in the model's ranked class probabilities (1 = correct top-1 prediction; 2 = second choice; lower is better).",
+                            format="#%d",
+                        ),
+                    },
+                )
     elif not presentation_mode and in_test_scope:
         st.info("This ligand has no prediction CSV rows.")
 

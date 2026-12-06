@@ -14,8 +14,10 @@ import numpy as np
 from src.visualizations.chemistry import (
     align_ligand_to_density,
     fetch_ligand_structure,
+    get_element_info,
     parse_ligand_from_cif,
     parse_mmcif_categories,
+    structure_to_viewer_payload,
 )
 from src.visualizations.data_index import (
     CLOUD_SPECS,
@@ -88,6 +90,8 @@ class TestChemistryParsing(unittest.TestCase):
         self.assertEqual(s.bonds[1].order, 2)
         self.assertEqual(s.metadata.name, "TEST LIGAND")
         self.assertAlmostEqual(s.metadata.formula_weight or 0.0, 40.02, places=2)
+        self.assertEqual(get_element_info("O"), ("Oxygen", 8, 15.999))
+        self.assertEqual(get_element_info("mg"), ("Magnesium", 12, 24.305))
 
     def test_parse_single_atom_key_value_cif(self) -> None:
         s = parse_ligand_from_cif(SAMPLE_SINGLE_ION_CIF, "3JBT_A_1302_MG", "3JBT", "A", "1302", "MG", "unit")
@@ -111,6 +115,11 @@ class TestChemistryParsing(unittest.TestCase):
         al = align_ligand_to_density(s, dense, use_cache=False)
         self.assertEqual(al.xcorr_shift_voxels_zyx, (1, -1, 2))
         self.assertAlmostEqual(al.heavy_in_density_frac, 1.0)
+        payload = structure_to_viewer_payload(al)
+        self.assertEqual(payload["atoms"][0]["name"], "Carbon")
+        self.assertAlmostEqual(payload["atoms"][0]["weight"], 12.011, places=3)
+        self.assertEqual(payload["atoms"][2]["name"], "Oxygen")
+        self.assertEqual(payload["atoms"][2]["z_num"], 8)
 
 
 class TestDataAndPredictions(unittest.TestCase):

@@ -71,6 +71,8 @@ On first launch, the app scans all five folders (~2 s) and saves a local cache t
 - If an entry is unavailable or obsolete, it automatically falls back to the RCSB Chemical Component Dictionary (CCD) ideal geometry.
 - **Zero manual alignment needed:** `.npz` voxel coordinates are converted from `(z, y, x)` to physical Ångström `(X, Y, Z)` at `0.2 Å/voxel`, centered on the ligand bounding box, and refined automatically via constrained 3D FFT cross-correlation (`±1.6 Å`) against `NoThresholdBlobs`.
 - **Chemistry representations:** `Ball & Stick` (default), `Sticks (Licorice)`, `Space-filling (VdW)`, and `Wireframe`, with standard CPK element coloring, selectable carbon color, optional atom labels, and hydrogen toggle.
+- **Interactive Atom Hover (non-chemist friendly):** Hover over any atom in any panel to see its full element name, chemical symbol, atom ID, **atomic weight in Daltons (`Da` / `g/mol`)**, atomic number, bonded neighbors, and 3D Ångström coordinates — while highlighting that exact atom simultaneously across all 5 synchronized views.
+- **Hover Help Everywhere:** Every header statistic, metadata field, CPK element chip, point-cloud table column, model-prediction column (`TU`, `TP`, `UP`, `Certainty`, `True Rank`, etc.), and sidebar control has a plain-English hover tooltip.
 
 ### Synchronized 5-View Grid & Single View
 - **5-View Synchronized Grid:** Renders all five point clouds simultaneously inside a **single WebGL canvas** (2+3 grid with raw blobs on top and 2000-pt clouds on the bottom, or `1 × 5` horizontal strip). Rotating, zooming, or panning in **any** panel moves all five panels in frame-perfect lockstep.
