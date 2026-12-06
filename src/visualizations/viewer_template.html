@@ -737,6 +737,8 @@ controls.dynamicDampingFactor = 0.14;
 controls.minDistance = 1.5;
 controls.maxDistance = sceneRadius * 12;
 
+let needsRender = true;
+
 function setCameraView(dirVec) {
   const dist = sceneRadius * 2.55;
   controls._lastAngle = 0;
@@ -746,6 +748,7 @@ function setCameraView(dirVec) {
   if (Math.abs(dirVec.y) > 0.95) camera.up.set(0, 0, -1);
   camera.lookAt(0, 0, 0);
   controls.update();
+  needsRender = true;
 }
 setCameraView(new THREE.Vector3(1.1, 0.85, 1.25));
 
@@ -1033,14 +1036,24 @@ function drawOverlay(ctx, W, H, scale, tiles) {
   ctx.restore();
 }
 
-// ---- Render Loop (Multi-Viewport Scissor Rendering) ----
+// ---- Render Loop (On-Demand Dirty-Flag Multi-Viewport Scissor Rendering) ----
 let curW = 1, curH = HEIGHT;
 let curTiles = [];
+let lastRenderW = 0, lastRenderH = 0, lastRenderPR = 0;
+const lastCamPos = new THREE.Vector3(NaN, NaN, NaN);
+const lastCamQuat = new THREE.Quaternion(NaN, NaN, NaN, NaN);
+const lastTarget = new THREE.Vector3(NaN, NaN, NaN);
 
 function renderAll(W, H, pixelRatio, ovTargetCtx) {
+  if (W <= 0 || H <= 0) return;
   const tiles = computeTiles(W, H);
-  renderer.setPixelRatio(pixelRatio);
-  renderer.setSize(W, H, false);
+  if (W !== lastRenderW || H !== lastRenderH || pixelRatio !== lastRenderPR) {
+    renderer.setPixelRatio(pixelRatio);
+    renderer.setSize(W, H, false);
+    lastRenderW = W;
+    lastRenderH = H;
+    lastRenderPR = pixelRatio;
+  }
   renderer.setScissorTest(true);
 
   for (let i = 0; i < panelScenes.length; i++) {
@@ -1075,7 +1088,12 @@ function resize() {
   ovCanvas.style.height = curH + 'px';
   controls.handleResize();
   curTiles = computeTiles(curW, curH);
+  needsRender = true;
   renderAll(curW, curH, dpr, ovCtx);
+  lastCamPos.copy(camera.position);
+  lastCamQuat.copy(camera.quaternion);
+  lastTarget.copy(controls.target);
+  needsRender = false;
 }
 window.addEventListener('resize', resize);
 
@@ -1083,8 +1101,17 @@ let animId = null;
 function animate() {
   animId = requestAnimationFrame(animate);
   controls.update();
+  const camMoved =
+    lastCamPos.distanceToSquared(camera.position) > 1e-10 ||
+    lastTarget.distanceToSquared(controls.target) > 1e-10 ||
+    Math.abs(lastCamQuat.dot(camera.quaternion)) < 0.9999999;
+  if (!needsRender && !camMoved) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   renderAll(curW, curH, dpr, ovCtx);
+  lastCamPos.copy(camera.position);
+  lastCamQuat.copy(camera.quaternion);
+  lastTarget.copy(controls.target);
+  needsRender = false;
 }
 
 // ---- Interactive Atom & Prediction-Badge Hover Tooltips ----
@@ -1106,6 +1133,7 @@ function positionTooltip(mx, my) {
 }
 
 function hideTooltip() {
+  if (hoveredAtomIdx !== -1 || hoveredTileIdx !== -1) needsRender = true;
   hoveredAtomIdx = -1;
   hoveredTileIdx = -1;
   hoverTip.style.display = 'none';
@@ -1145,6 +1173,7 @@ glCanvas.addEventListener('pointermove', (e) => {
   // 1. Check prediction badge hover first (when not in Presentation Mode)
   for (const hb of badgeHitBoxes) {
     if (mx >= hb.x && mx <= hb.x + hb.w && my >= hb.y && my <= hb.y + hb.h) {
+      if (hoveredAtomIdx !== -1) needsRender = true;
       hoveredAtomIdx = -1;
       glCanvas.style.cursor = 'help';
       const rowsHtml = (hb.badge.details || [])
@@ -1210,8 +1239,11 @@ glCanvas.addEventListener('pointermove', (e) => {
     return;
   }
 
-  hoveredAtomIdx = bestAtom.idx;
-  hoveredTileIdx = tileIdx;
+  if (hoveredAtomIdx !== bestAtom.idx || hoveredTileIdx !== tileIdx) {
+    hoveredAtomIdx = bestAtom.idx;
+    hoveredTileIdx = tileIdx;
+    needsRender = true;
+  }
   glCanvas.style.cursor = 'pointer';
   const a = bestAtom.atom;
   const col = CPK_COLORS[a.el] || '#94a3b8';
