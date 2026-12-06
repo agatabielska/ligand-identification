@@ -32,7 +32,7 @@ from src.visualizations.data_index import (
     CloudData,
     DatasetCatalog,
 )
-from src.visualizations.predictions_index import PredictionsCatalog
+from src.visualizations.predictions_index import PredictionsCatalog, load_predictions_catalog
 from src.visualizations.ui_common import (
     element_legend_html as _element_legend_html,
     get_2d_svg_cached,
@@ -685,9 +685,17 @@ def render_class_explorer() -> None:
             st.info("Check at least one dataset (`TU`, `TP`, `UP`) or click **All** to view performance and confusion statistics.")
             return
 
-        filtered_summary = preds.get_class_summary(
-            selected_class, objective=pred_objective, datasets=active_ds
-        )
+        try:
+            filtered_summary = preds.get_class_summary(
+                selected_class, objective=pred_objective, datasets=active_ds
+            )
+        except TypeError:
+            # Handle stale @st.cache_resource PredictionsCatalog across hot reloads
+            st.cache_resource.clear()
+            preds = load_predictions_catalog()
+            filtered_summary = preds.get_class_summary(
+                selected_class, objective=pred_objective, datasets=active_ds
+            )
 
         col_perf, col_conf = st.columns([1.25, 1.25])
 

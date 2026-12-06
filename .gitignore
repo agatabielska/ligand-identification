@@ -44,3 +44,7 @@ results/
 /minkloc/MEtestvenv/
 /minkloc/cfg/neptune.yaml
 /minkloc/docker/.env
+
+*.zip
+src/experiments/ensemble3models/outputs
+optimize_head_ensemble.db

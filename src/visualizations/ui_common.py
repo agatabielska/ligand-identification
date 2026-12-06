@@ -71,7 +71,7 @@ def get_dataset_catalog() -> DatasetCatalog:
 
 
 @st.cache_resource(show_spinner="Loading model prediction CSVs...")
-def get_predictions_catalog() -> PredictionsCatalog:
+def get_predictions_catalog(_schema_version: int = 2) -> PredictionsCatalog:
     return load_predictions_catalog()
 
 
