@@ -759,7 +759,7 @@ def align_ligand_to_density(
     structure: LigandStructure,
     dense_zyx: np.ndarray,
     voxel_size: float = VOXEL_SIZE_ANGSTROM,
-    max_shift_voxels: int = 8,
+    max_shift_voxels: int = 3,
     use_cache: bool = True,
 ) -> AlignedLigand:
     """Automatically align real PDB ligand coordinates into the shared Ångström `(X, Y, Z)` cloud frame.
@@ -806,7 +806,11 @@ def align_ligand_to_density(
     if use_cache and cache_file.exists():
         try:
             c = json.loads(cache_file.read_text(encoding="utf-8"))
-            if c.get("shape_zyx") == list(shape_zyx) and c.get("source") == structure.source:
+            if (
+                c.get("v") == 2
+                and c.get("shape_zyx") == list(shape_zyx)
+                and c.get("source") == structure.source
+            ):
                 shift_zyx = tuple(int(v) for v in c["shift_zyx"])
                 method = str(c.get("method", "bbox+fft_xcorr"))
         except Exception:
@@ -855,6 +859,7 @@ def align_ligand_to_density(
                 cache_file.write_text(
                     json.dumps(
                         {
+                            "v": 2,
                             "shape_zyx": list(shape_zyx),
                             "source": structure.source,
                             "shift_zyx": list(shift_zyx),
