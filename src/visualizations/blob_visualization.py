@@ -1,18 +1,19 @@
-import base64
-import json
-
 import streamlit as st
 import streamlit.components.v1 as components
 import numpy as np
-from plotly.colors import sequential
 import sys
 from pathlib import Path
 import inspect
 import uuid
 from typing import Any, List
 
-# Ensure src is in sys.path for imports
-sys.path.append(str(Path(__file__).resolve().parent.parent))
+# Ensure repo root and src are in sys.path for both standalone and multi-page runs
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent.parent))
+
 from utils.sampling_strategies import (
     RandomSelectionTransform,
     UniformSelectionTransform,
@@ -26,10 +27,10 @@ from utils.sampling_strategies import (
     TemperatureScaling,
 )
 from visualizations.blob_kind import recognise
-from visualizations.render_blob import auto_sigma, splat_to_grid
+from src.visualizations.data_index import VOXEL_SIZE_ANGSTROM, CloudData
+from src.visualizations.viewer_builder import build_viewer_html
 
 PLOT_HEIGHT = 500
-PLOT_TEMPLATE = (Path(__file__).parent / "progressive_plot.html").read_text(encoding="utf-8")
 
 # Registry of available Transform classes for the custom stack editor
 TRANSFORM_CLASSES = {
@@ -117,42 +118,89 @@ def apply_stack_cached(blob: np.ndarray, stack: List[dict]) -> tuple[np.ndarray,
     return instantiate_and_apply_stack(blob.copy(), stack)
 
 
-def _b64(a: np.ndarray) -> str:
-    return base64.b64encode(np.ascontiguousarray(a).tobytes()).decode()
-
-
 @st.cache_data(max_entries=64, show_spinner=False)
-def plot_html(data: np.ndarray, title: str, mode: str = "points", filename: str = "plot", weight: str = "values",
-              floor: float = 0.0, alpha: float = 1.0, max_points: int = 0) -> str:
+def plot_html(
+    data: np.ndarray,
+    title: str,
+    mode: str = "points",
+    filename: str = "plot",
+    weight: str = "values",
+    floor: float = 0.0,
+    alpha: float = 0.65,
+    max_points: int = 50000,
+    colormap: str = "ice",
+    density_alpha: bool = True,
+    theme: str = "light",
+    point_size: float = 4.5,
+) -> str:
+    """Render a transformed 3D blob with the unified Three.js TrackballControls viewer.
 
-    """Self-contained three.js page (progressive_plot.html): axes at once, then points stream into GPU buffers.
-
-    Only compact typed arrays go to the browser (uint16 coords, float32 values, uint8 volume grid); spheres and
-    isosurfaces are built client-side. weight="count" for points drawn ∝ density, so volume mode doesn't count it twice.
+    Strictly omits zero/non-positive voxels and uses density-weighted alpha so near-zero
+    values fade cleanly to transparent instead of occluding the dense core.
     """
-    cut = floor * float(data.max()) if floor > 0 and data.size else 0.0  # display floor, not a resampling threshold
-    idx = np.argwhere(data > cut)
-    if max_points and len(idx) > max_points:  # thin for display only; the blob itself is untouched
-        idx = idx[np.sort(np.random.default_rng(0).choice(len(idx), max_points, replace=False))]
-    raw = data[tuple(idx.T)]
+    vmax_all = float(data.max()) if data.size else 0.0
+    cut = floor * vmax_all if (floor > 0.0 and vmax_all > 0.0) else 0.0
+    idx_zyx = np.argwhere(data > cut)
+    total_nonzero = int(np.count_nonzero(data > 0))
+    if max_points and len(idx_zyx) > max_points:
+        sel = np.random.default_rng(0).choice(len(idx_zyx), max_points, replace=False)
+        sel.sort()
+        idx_zyx = idx_zyx[sel]
+    raw = data[tuple(idx_zyx.T)].astype(np.float32) if len(idx_zyx) else np.empty(0, dtype=np.float32)
+    if len(raw):
+        vmin, vmax = float(raw.min()), float(raw.max())
+        # Normalize relative to [0, vmax] (not [vmin, vmax]) when floor==0 so tiny values near 0 stay near 0 alpha
+        denom = vmax if (floor == 0.0 and vmax > 0.0) else (vmax - vmin + 1e-9)
+        base = 0.0 if (floor == 0.0 and vmax > 0.0) else vmin
+        values_norm = np.clip((raw - base) / (denom + 1e-9), 0.0, 1.0).astype(np.float32)
+        coords_xyz = idx_zyx[:, [2, 1, 0]].astype(np.float32) * np.float32(VOXEL_SIZE_ANGSTROM)
+    else:
+        vmin, vmax = 0.0, 0.0
+        values_norm = np.empty(0, dtype=np.float32)
+        coords_xyz = np.empty((0, 3), dtype=np.float32)
 
-    norm = (raw - raw.min()) / (np.ptp(raw) + 1e-9) if len(raw) else raw
-    order = np.random.default_rng(0).permutation(len(idx))  # random arrival order: whole shape appears, then densifies
-    payload: dict[str, Any] = dict(
-        mode=mode, title=title, filename=filename, height=PLOT_HEIGHT, colorscale=sequential.Viridis,
-        alpha=alpha,
-        shape=list(data.shape), n=len(idx),
-
-        coords=_b64(idx[order].astype(np.uint16)), values=_b64(norm[order].astype(np.float32)))
-    if mode == "spheres":
-        payload.update(radius=0.6)  # voxels, as in render_blob.spheres_trace
-    elif mode == "volume" and len(idx):
-        coords = idx.astype(float)
-        sigma = auto_sigma(coords)
-        grid, origin = splat_to_grid(coords, raw, sigma, weight)
-        grid = np.rint(255 * grid / (grid.max() or 1.0)).astype(np.uint8)  # 8 bits is plenty for isolevels 0.15-0.6
-        payload.update(grid=_b64(grid), grid_shape=list(grid.shape), origin=origin.tolist())
-    return PLOT_TEMPLATE.replace("__PAYLOAD__", json.dumps(payload))
+    shape_zyx = (int(data.shape[0]), int(data.shape[1]), int(data.shape[2]))
+    shape_xyz = (shape_zyx[2], shape_zyx[1], shape_zyx[0])
+    is_sparse = total_nonzero <= 2500
+    cloud = CloudData(
+        key="stack",
+        label=title,
+        coords_xyz=coords_xyz,
+        values=raw,
+        values_norm=values_norm,
+        shape_zyx=shape_zyx,
+        shape_xyz=shape_xyz,
+        total_nonzero=total_nonzero,
+        displayed_count=int(len(raw)),
+        vmin=vmin,
+        vmax=vmax,
+        is_sparse=is_sparse,
+        density_sampled=(weight == "count"),
+    )
+    cloud_mode = "isosurface" if mode in ("volume", "isosurface") else mode
+    options = {
+        "layout": "strip",
+        "theme": theme,
+        "show_molecule": False,
+        "show_labels": False,
+        "show_hydrogens": False,
+        "show_box": False,
+        "cloud_mode": cloud_mode,
+        "colormap": colormap,
+        "cloud_opacity": float(alpha),
+        "density_alpha": bool(density_alpha),
+        "point_size": float(point_size),
+        "sphere_radius": 0.14,
+        "presentation_mode": True,
+    }
+    return build_viewer_html(
+        aligned=None,
+        clouds=[cloud],
+        shape_xyz=shape_xyz,
+        options=options,
+        height=PLOT_HEIGHT,
+        export_filename=filename,
+    )
 
 
 def show_intensity_histogram(values: np.ndarray, title: str, nbins: int = 50) -> None:
@@ -194,6 +242,36 @@ def update_global_render_mode():
 st.session_state.setdefault("render_mode_all", "points")
 st.sidebar.radio("3D rendering (all stacks)", RENDER_MODES, key="render_mode_all",
                  on_change=sync_all_render_modes, help=RENDER_HELP)
+CMAP_MAP = {
+    "Ice / Cyan": "ice",
+    "Viridis": "viridis",
+    "Plasma": "plasma",
+    "Cividis": "cividis",
+    "Inferno": "inferno",
+    "Coolwarm": "coolwarm",
+    "Slate / Gray": "slate",
+}
+pg_colormap = CMAP_MAP[
+    st.sidebar.selectbox(
+        "Density colormap",
+        list(CMAP_MAP.keys()),
+        index=0,
+        key="pg_colormap",
+        help="Same density colormaps as the main Ligand & 5-Cloud Viewer.",
+    )
+]
+pg_density_alpha = st.sidebar.checkbox(
+    "Density-weighted opacity",
+    value=True,
+    key="pg_density_alpha",
+    help="Fades low/near-zero values to transparent so dense inner structure stays clearly visible.",
+)
+pg_point_size = st.sidebar.slider("Point size", 1.5, 10.0, 4.5, 0.5, key="pg_point_size")
+pg_cap_map = {"20,000 pts": 20000, "50,000 pts (Recommended)": 50000, "100,000 pts": 100000, "All points": 0}
+pg_max_points = pg_cap_map[
+    st.sidebar.selectbox("Max points displayed (raw blobs)", list(pg_cap_map.keys()), index=1, key="pg_max_pts")
+]
+pg_theme = "dark" if st.sidebar.radio("Canvas background", ["Light", "Dark"], horizontal=True, index=0, key="pg_theme") == "Dark" else "light"
 
 # File upload
 uploaded_file = st.file_uploader("Choose an NPZ file", type=["npz"])
@@ -294,10 +372,10 @@ if uploaded_file is not None:
                     render_mode = st.radio("3D rendering", RENDER_MODES, key=f"render_mode_{i}", horizontal=True,
                                            on_change=update_global_render_mode, help=RENDER_HELP)
                     floor, alpha = st.columns(2)
-                    floor = floor.slider("Display floor (% of max)", 0.0, 10.0, 0.0, 0.5, key=f"floor_{i}",
+                    floor = floor.slider("Display floor (% of max)", 0.0, 50.0, 0.0, 1.0, key=f"floor_{i}",
                                          help="Hides voxels below this share of the blob's max. Display only: the blob "
                                               "and any transform stack are untouched.") / 100.0
-                    alpha = alpha.slider("Opacity", 0.05, 1.0, 1.0, 0.05, key=f"alpha_{i}")
+                    alpha = alpha.slider("Opacity", 0.05, 1.0, 0.65, 0.05, key=f"alpha_{i}")
 
                     # ids stripped so identical stacks share a cache entry (same samples), as before
                     sampled_data, notes, stack_sampled = apply_stack_cached(
@@ -305,15 +383,28 @@ if uploaded_file is not None:
                     title = f"Plot {i + 1}: {len(stack) - len(notes)} of {len(stack)} transforms applied"
 
                     # Show stats
-                    n_points = np.count_nonzero(sampled_data)
-                    st.caption(f"Points displayed: {n_points}")
+                    n_points = np.count_nonzero(sampled_data > 0)
+                    st.caption(f"Positive points: {n_points:,}")
 
                     # One final render per plot; identical HTML on a rerun leaves the iframe alone (no reload).
                     weight = "count" if info["density_sampled"] or stack_sampled else "values"
-                    components.html(plot_html(sampled_data, title, render_mode, f"plot_{i + 1}_{render_mode}", weight,
-                                              floor=floor, alpha=alpha),
-
-                                    height=PLOT_HEIGHT + 20)
+                    components.html(
+                        plot_html(
+                            sampled_data,
+                            title,
+                            render_mode,
+                            f"plot_{i + 1}_{render_mode}",
+                            weight,
+                            floor=floor,
+                            alpha=alpha,
+                            max_points=pg_max_points,
+                            colormap=pg_colormap,
+                            density_alpha=pg_density_alpha,
+                            theme=pg_theme,
+                            point_size=pg_point_size,
+                        ),
+                        height=PLOT_HEIGHT + 20,
+                    )
 
                     # Below each scatter, show a histogram of intensities for displayed points
                     intensities = sampled_data[sampled_data > 0]

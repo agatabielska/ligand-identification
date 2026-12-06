@@ -650,7 +650,7 @@ function buildCloudObject(panel) {
         float r2 = dot(uv, uv);
         if (r2 > 0.25) discard;
         float soft = smoothstep(0.25, 0.14, r2);
-        float w = mix(1.0, pow(clamp(vVal, 0.06, 1.0), 1.35), uDensAlpha);
+        float w = mix(1.0, pow(clamp(vVal, 0.015, 1.0), 1.45), uDensAlpha);
         float a = uOpacity * w * soft;
         if (a < 0.01) discard;
         gl_FragColor = vec4(vColor, a);
