@@ -421,6 +421,29 @@ class TestStreamlitAppEndToEnd(unittest.TestCase):
         self.assertIn("Show class", conf_table_df.columns)
         self.assertGreater(len(conf_table_df), 0)
 
+    def test_xai_explorer_apptest(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        at = AppTest.from_file("src/visualizations/xai_explorer.py", default_timeout=45)
+        at.run()
+        self.assertEqual(len(at.exception), 0, f"XAI Explorer exceptions: {at.exception}")
+
+        # Exercise all 4 comparison layouts when precomputed xai_maps exist
+        xai = load_xai_catalog()
+        if xai.has_data:
+            for opt in (
+                "Compare Models",
+                "Compare Datasets (TU / TP / UP)",
+                "Predicted vs. True (Misclassified)",
+                "Compare 4 Methods",
+            ):
+                mode_radio = next(r for r in at.radio if r.label == "Comparison layout")
+                mode_radio.set_value(opt).run()
+                self.assertEqual(
+                    len(at.exception), 0, f"XAI Explorer exceptions in mode {opt}: {at.exception}"
+                )
+            self.assertGreaterEqual(len(at.dataframe), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
