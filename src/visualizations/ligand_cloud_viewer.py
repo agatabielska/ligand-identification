@@ -445,16 +445,43 @@ def render_page() -> None:
 
         cur_idx = candidates.index(st.session_state.selected_sample_id)
 
+        def _nav_set(target_sid: str) -> None:
+            st.session_state["selected_sample_id"] = target_sid
+            st.session_state["lcv_ligand_select"] = target_sid
+
+        def _nav_rand(pool: list[str], current: str) -> None:
+            if len(pool) > 1:
+                pick = random.choice(pool)
+                if pick == current:
+                    pick = pool[(pool.index(current) + 1) % len(pool)]
+            else:
+                pick = pool[0]
+            _nav_set(pick)
+
+        def _on_select_ligand() -> None:
+            val = st.session_state.get("lcv_ligand_select")
+            if val:
+                st.session_state["selected_sample_id"] = val
+
         nav1, nav2, nav3 = st.columns(3)
-        if nav1.button("◀ Prev", width="stretch"):
-            st.session_state.selected_sample_id = candidates[(cur_idx - 1) % len(candidates)]
-            st.rerun()
-        if nav2.button("🎲 Rand", width="stretch"):
-            st.session_state.selected_sample_id = random.choice(candidates)
-            st.rerun()
-        if nav3.button("Next ▶", width="stretch"):
-            st.session_state.selected_sample_id = candidates[(cur_idx + 1) % len(candidates)]
-            st.rerun()
+        nav1.button(
+            "◀ Prev",
+            width="stretch",
+            on_click=_nav_set,
+            args=(candidates[(cur_idx - 1) % len(candidates)],),
+        )
+        nav2.button(
+            "🎲 Rand",
+            width="stretch",
+            on_click=_nav_rand,
+            args=(candidates, st.session_state.selected_sample_id),
+        )
+        nav3.button(
+            "Next ▶",
+            width="stretch",
+            on_click=_nav_set,
+            args=(candidates[(cur_idx + 1) % len(candidates)],),
+        )
 
         # Windowed dropdown so Streamlit stays snappy even with 66,557 items
         max_dropdown = 500
@@ -467,15 +494,17 @@ def render_page() -> None:
             if st.session_state.selected_sample_id not in dropdown_opts:
                 dropdown_opts = [st.session_state.selected_sample_id] + dropdown_opts
 
+        if st.session_state.get("lcv_ligand_select") not in dropdown_opts:
+            st.session_state["lcv_ligand_select"] = st.session_state.selected_sample_id
+
         selected_id = st.selectbox(
             "Select ligand",
             options=dropdown_opts,
-            index=dropdown_opts.index(st.session_state.selected_sample_id),
+            key="lcv_ligand_select",
+            on_change=_on_select_ligand,
             format_func=lambda sid: f"{sid}  ({catalog.entries[sid]['mapped_class']})",
         )
-        if selected_id != st.session_state.selected_sample_id:
-            st.session_state.selected_sample_id = selected_id
-            st.rerun()
+        st.session_state["selected_sample_id"] = selected_id
         if len(candidates) > max_dropdown:
             st.caption(f"Showing {len(dropdown_opts)} of {len(candidates):,} — use Search above to jump directly.")
 

@@ -329,6 +329,20 @@ class TestStreamlitAppEndToEnd(unittest.TestCase):
         # Normal mode shows 3 dataframes (cloud summary, color-coded Model x Dataset matrix, full details)
         n_df_normal = len(at.dataframe)
         self.assertGreaterEqual(n_df_normal, 3)
+
+        # Changing sidebar controls below Rand and clicking '🎲 Rand' must preserve ALL settings
+        h_cb = next(cb for cb in at.checkbox if cb.label == "Hydrogens")
+        h_cb.set_value(True).run()
+        ab_slider = next(sl for sl in at.slider if "Alpha boost" in sl.label)
+        ab_slider.set_value(0.25).run()
+        prev_sid = at.session_state["selected_sample_id"]
+        rand_btn = next(b for b in at.button if "Rand" in b.label)
+        rand_btn.click().run()
+        self.assertEqual(len(at.exception), 0, f"Rand click exceptions: {at.exception}")
+        self.assertNotEqual(at.session_state["selected_sample_id"], prev_sid)
+        self.assertTrue(next(cb for cb in at.checkbox if cb.label == "Hydrogens").value)
+        self.assertAlmostEqual(next(sl for sl in at.slider if "Alpha boost" in sl.label).value, 0.25, places=2)
+
         # Clicking the 'Compare true ... vs all distinct wrong predictions' button opens the popout cleanly
         cmp_btns = [b for b in at.button if "Compare true" in b.label]
         if cmp_btns:
