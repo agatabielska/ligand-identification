@@ -123,7 +123,7 @@ def _b64(a: np.ndarray) -> str:
 
 @st.cache_data(max_entries=64, show_spinner=False)
 def plot_html(data: np.ndarray, title: str, mode: str = "points", filename: str = "plot", weight: str = "values",
-              floor: float = 0.0, alpha: float = 1.0, max_points: int = 0) -> str:
+              floor: float = 0.0, alpha: float = 1.0, max_points: int = 0, template: str = PLOT_TEMPLATE) -> str:
 
     """Self-contained three.js page (progressive_plot.html): axes at once, then points stream into GPU buffers.
 
@@ -152,7 +152,7 @@ def plot_html(data: np.ndarray, title: str, mode: str = "points", filename: str 
         grid, origin = splat_to_grid(coords, raw, sigma, weight)
         grid = np.rint(255 * grid / (grid.max() or 1.0)).astype(np.uint8)  # 8 bits is plenty for isolevels 0.15-0.6
         payload.update(grid=_b64(grid), grid_shape=list(grid.shape), origin=origin.tolist())
-    return PLOT_TEMPLATE.replace("__PAYLOAD__", json.dumps(payload))
+    return template.replace("__PAYLOAD__", json.dumps(payload))
 
 
 def show_intensity_histogram(values: np.ndarray, title: str, nbins: int = 50) -> None:
@@ -308,7 +308,10 @@ if uploaded_file is not None:
                     # One final render per plot; identical HTML on a rerun leaves the iframe alone (no reload).
                     weight = "count" if info["density_sampled"] or stack_sampled else "values"
                     components.html(plot_html(sampled_data, title, render_mode, f"plot_{i + 1}_{render_mode}", weight,
-                                              floor=floor, alpha=alpha),
+                                              floor=floor, alpha=alpha,
+                                              # st.cache_data keys on source code only: pass the template so edits to it
+                                              # aren't masked by stale cached HTML (e.g. without the camera persistence)
+                                              template=PLOT_TEMPLATE),
 
                                     height=PLOT_HEIGHT + 20)
 
