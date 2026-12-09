@@ -29,7 +29,9 @@ class RandomSelectionTransform(Transform):
     def __init__(self, max_blob_size: int = 2000):
         self.max_blob_size = max_blob_size
 
-    def preprocess(self, blob: np.ndarray) -> np.ndarray:
+    def preprocess(
+        self, blob: np.ndarray, rng: np.random.Generator | None = None
+    ) -> np.ndarray:
         if self.max_blob_size is None:
             raise ValueError(
                 "max_blob_size has to be specified for RandomSelectionTransform"
@@ -38,8 +40,9 @@ class RandomSelectionTransform(Transform):
         if non_zeros[0].shape[0] <= self.max_blob_size:
             return blob
 
-        indices_mask = np.array(range(non_zeros[0].shape[0]))
-        indices_mask = np.random.choice(
+        indices_mask = np.arange(non_zeros[0].shape[0])
+        choice_fn = rng.choice if rng is not None else np.random.choice
+        indices_mask = choice_fn(
             indices_mask, size=self.max_blob_size, replace=False
         )
         x = non_zeros[0][indices_mask]
@@ -174,16 +177,19 @@ class ProbabilisticSelectionTransform(Transform):
     def __init__(self, max_blob_size: int = 2000):
         self.max_blob_size = max_blob_size
 
-    def preprocess(self, blob: np.ndarray) -> np.ndarray:
+    def preprocess(
+        self, blob: np.ndarray, rng: np.random.Generator | None = None
+    ) -> np.ndarray:
         non_zeros = blob.nonzero()
         if non_zeros[0].shape[0] <= self.max_blob_size:
             return blob
 
         probabilities = blob[non_zeros]
-        probabilities /= probabilities.sum()
+        probabilities = probabilities / probabilities.sum()
 
-        indices_mask = np.array(range(non_zeros[0].shape[0]))
-        indices_mask = np.random.choice(
+        indices_mask = np.arange(non_zeros[0].shape[0])
+        choice_fn = rng.choice if rng is not None else np.random.choice
+        indices_mask = choice_fn(
             indices_mask, size=self.max_blob_size, replace=False, p=probabilities
         )
         x = non_zeros[0][indices_mask]
@@ -194,6 +200,88 @@ class ProbabilisticSelectionTransform(Transform):
         mask[x, y, z] = 1.0
 
         return blob * mask
+
+
+def disjoint_probabilistic_sample(
+    blob: np.ndarray,
+    point_counts: tuple[int, ...] = (500, 1000, 1500, 2000),
+    rng: np.random.Generator | None = None,
+) -> tuple[dict[int, dict[str, np.ndarray]], bool]:
+    """Sample probabilistically weighted point clouds for multiple sizes from one blob.
+
+    When the blob has at least ``sum(point_counts)`` positive voxels, the returned
+    point clouds are strictly pairwise disjoint (zero shared voxels) while sharing
+    the same marginal density distribution (the drawn pool is shuffled before slicing).
+
+    When a blob has fewer than ``sum(point_counts)`` positive voxels, the ligand is
+    never dropped: unused voxels are assigned first to minimize cross-dataset overlap,
+    and overlapping voxels from the blob are reused across sizes as needed while
+    keeping ``min(n_positive, k)`` unique voxels inside each individual file.
+
+    Returns ``(samples_by_count, had_overlap)``.
+    """
+    if rng is None:
+        rng = np.random.default_rng()
+
+    mask = blob > 0
+    coords = np.argwhere(mask)
+    values = blob[mask]
+    n_pos = int(values.shape[0])
+    shape = np.asarray(blob.shape)
+
+    if n_pos == 0:
+        empty = {"indices": coords, "values": values, "shape": shape}
+        return {k: empty for k in point_counts}, False
+
+    probs = values.astype(np.float64)
+    prob_sum = probs.sum()
+    probs = probs / prob_sum if prob_sum > 0 else np.full(n_pos, 1.0 / n_pos)
+
+    total_needed = sum(point_counts)
+    samples: dict[int, dict[str, np.ndarray]] = {}
+
+    if n_pos >= total_needed:
+        pool = rng.choice(n_pos, size=total_needed, replace=False, p=probs)
+        rng.shuffle(pool)
+        offset = 0
+        for k in point_counts:
+            sel = np.sort(pool[offset : offset + k])
+            samples[k] = {
+                "indices": coords[sel],
+                "values": values[sel],
+                "shape": shape,
+            }
+            offset += k
+        return samples, False
+
+    # Fewer positive voxels than sum(point_counts): preserve every ligand and
+    # minimize cross-size overlap, allowing reuse across sizes when unavoidable.
+    available = np.ones(n_pos, dtype=bool)
+    for k in point_counts:
+        if n_pos <= k:
+            sel = np.arange(n_pos)
+        else:
+            unused = np.flatnonzero(available)
+            if unused.shape[0] >= k:
+                unused_probs = probs[unused]
+                unused_probs = unused_probs / unused_probs.sum()
+                sel = rng.choice(unused, size=k, replace=False, p=unused_probs)
+                available[sel] = False
+            else:
+                used = np.flatnonzero(~available)
+                needed = k - unused.shape[0]
+                used_probs = probs[used]
+                used_probs = used_probs / used_probs.sum()
+                extra = rng.choice(used, size=needed, replace=False, p=used_probs)
+                sel = np.concatenate([unused, extra])
+                available[unused] = False
+            sel = np.sort(sel)
+        samples[k] = {
+            "indices": coords[sel],
+            "values": values[sel],
+            "shape": shape,
+        }
+    return samples, True
 
 
 class SpatialNormalization(Transform):
