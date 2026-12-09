@@ -5,12 +5,11 @@ import math
 import pytorch_lightning as pl
 import torch
 import torch.nn as nn
-import torchmetrics
 
 from src.utils.losses import build_loss
 from src.models.e3nn.features import sh_coefficients
 from src.models.e3nn.spectral_net import SpectralNet
-from src.utils.metrics import compute_metrics
+from src.utils.metrics import compute_epoch_metrics
 
 
 # Indices of the 12 optional scalar features used by the global branch.
@@ -133,12 +132,10 @@ class ConfigurableSpectralModel(pl.LightningModule):
             previous = width
         layers.append(nn.Linear(previous, num_classes))
         self.head = nn.Sequential(*layers)
-        self.val_recall = torchmetrics.Recall(
-            num_classes=num_classes, average="macro", task="multiclass", zero_division=0
-        )
-        self.test_recall = torchmetrics.Recall(
-            num_classes=num_classes, average="macro", task="multiclass", zero_division=0
-        )
+        self._val_logits: list[torch.Tensor] = []
+        self._val_targets: list[torch.Tensor] = []
+        self._test_logits: list[torch.Tensor] = []
+        self._test_targets: list[torch.Tensor] = []
 
     def set_class_counts(self, counts: torch.Tensor):
         prior = (counts.float() + 1.0) / (counts.sum() + len(counts))
@@ -205,36 +202,58 @@ class ConfigurableSpectralModel(pl.LightningModule):
                  batch_size=x.size(0))
         return loss
 
-    def _eval_step(self, batch, prefix: str, recall):
+    def _eval_forward(self, batch):
         x, y, global_batch = batch
         y = y.view(-1)
         if self.global_branch is not None:
             global_batch = (global_batch - self.global_mean) / self.global_std
             global_batch = global_batch[:, self.global_columns]
         logits = self(x, global_values=global_batch).float()
-        metrics = compute_metrics(logits, y, self.num_classes)
-        loss = self.loss_fn(logits, y)
-        recall.update(logits.argmax(1), y)
+        return logits, y
+
+    def _log_epoch_eval(
+        self,
+        logits_list: list[torch.Tensor],
+        targets_list: list[torch.Tensor],
+        prefix: str,
+    ) -> None:
+        if not logits_list:
+            return
+        logits = torch.cat(logits_list, dim=0).to(self.device)
+        targets = torch.cat(targets_list, dim=0).to(self.device)
+        metrics = compute_epoch_metrics(logits, targets, self.num_classes)
+        train_loss_val = self.loss_fn(logits, targets)
         for name, value in metrics.items():
-            if name == "loss":
-                continue
-            self.log(f"{prefix}_{name}", value, on_step=False, on_epoch=True, batch_size=x.size(0))
-        self.log(f"{prefix}_loss", loss, on_step=False, on_epoch=True, batch_size=x.size(0))
-        return loss
+            self.log(f"{prefix}_{name}", value, on_step=False, on_epoch=True, prog_bar=(name in ("loss", "acc")))
+        self.log(f"{prefix}_train_loss_fn", train_loss_val, on_step=False, on_epoch=True)
+
+    def on_validation_epoch_start(self):
+        self._val_logits.clear()
+        self._val_targets.clear()
 
     def validation_step(self, batch, batch_idx):
-        return self._eval_step(batch, "val", self.val_recall)
-
-    def test_step(self, batch, batch_idx):
-        return self._eval_step(batch, "test", self.test_recall)
+        logits, y = self._eval_forward(batch)
+        self._val_logits.append(logits.detach().cpu())
+        self._val_targets.append(y.detach().cpu())
 
     def on_validation_epoch_end(self):
-        self.log("val_macro_recall", self.val_recall.compute())
-        self.val_recall.reset()
+        self._log_epoch_eval(self._val_logits, self._val_targets, "val")
+        self._val_logits.clear()
+        self._val_targets.clear()
+
+    def on_test_epoch_start(self):
+        self._test_logits.clear()
+        self._test_targets.clear()
+
+    def test_step(self, batch, batch_idx):
+        logits, y = self._eval_forward(batch)
+        self._test_logits.append(logits.detach().cpu())
+        self._test_targets.append(y.detach().cpu())
 
     def on_test_epoch_end(self):
-        self.log("test_macro_recall", self.test_recall.compute())
-        self.test_recall.reset()
+        self._log_epoch_eval(self._test_logits, self._test_targets, "test")
+        self._test_logits.clear()
+        self._test_targets.clear()
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(self.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay)

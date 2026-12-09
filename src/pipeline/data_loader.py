@@ -71,8 +71,12 @@ class GPULoader:
         self.shuffle = shuffle
         self.device = device
         self.on_gpu = False
-        self.generator = torch.Generator(device=device)
+        self.generator = torch.Generator(device="cpu")
         self.generator.manual_seed(seed)
+        if hasattr(dataset, "label_to_idx"):
+            self.num_classes = len(dataset.label_to_idx)
+        else:
+            self.num_classes = int(y.max().item()) + 1 if y.numel() else 0
         if device.type == "cuda":
             try:
                 self.x, self.y = x.to(device), y.to(device)
@@ -94,12 +98,13 @@ class GPULoader:
 
     def __iter__(self):
         count = len(self.y)
-        index_device = self.device if self.on_gpu else "cpu"
         indices = (
-            torch.randperm(count, generator=self.generator, device=index_device)
+            torch.randperm(count, generator=self.generator)
             if self.shuffle
-            else torch.arange(count, device=index_device)
+            else torch.arange(count)
         )
+        if self.on_gpu:
+            indices = indices.to(self.device)
         for start in range(0, count, self.batch_size):
             batch_indices = indices[start : start + self.batch_size]
             x, y = self.x[batch_indices], self.y[batch_indices]
@@ -163,20 +168,25 @@ def build_data(cfg: DictConfig, model_type: str):
     seed = int(cfg.seed)
     if cfg.machine.use_gpu_loader:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        return tuple(
+        loaders = tuple(
             GPULoader(datasets[split], batch_size, split == "train", device, workers, seed)
             for split in splits
         )
-    return tuple(
-        DataLoader(
-            datasets[split],
-            batch_size=batch_size,
-            shuffle=split == "train",
-            num_workers=workers if not cfg.machine.cache_dataset else 1,
-            pin_memory=cfg.machine.pin_memory,
-            persistent_workers=workers > 0,
-            worker_init_fn=seed_worker,
-            generator=torch.Generator().manual_seed(seed),
+    else:
+        loaders = tuple(
+            DataLoader(
+                datasets[split],
+                batch_size=batch_size,
+                shuffle=split == "train",
+                num_workers=workers if not cfg.machine.cache_dataset else 1,
+                pin_memory=cfg.machine.pin_memory,
+                persistent_workers=workers > 0,
+                worker_init_fn=seed_worker,
+                generator=torch.Generator().manual_seed(seed),
+            )
+            for split in splits
         )
-        for split in splits
-    )
+    for loader in loaders:
+        loader.num_classes = len(classes)
+        loader.classes = classes
+    return loaders

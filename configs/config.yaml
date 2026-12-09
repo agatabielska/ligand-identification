@@ -11,7 +11,8 @@ seed: 42
   
 train:
   epochs: 25
-  out_channels: 91
+  out_channels: 79
+  evaluate_test: true
   normalize_data: true
   gradient_clip_val: null
   loss:

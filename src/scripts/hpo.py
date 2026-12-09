@@ -394,20 +394,36 @@ def run_tune(args, search: Search, base_overrides: list[str], output_dir: Path) 
 class MergedTensorLoader:
     """Minimal GPULoader-style loader over concatenated (x, y, g) tensors.
 
-    Yields shuffled (x, y, g) batches each epoch, drops the last incomplete batch
-    (BatchNorm dislikes tiny batches) and exposes .x/.y/.g like the loaders it replaces.
+    Yields deterministically shuffled (x, y, g) batches each epoch, drops a trailing
+    size-1 batch (BatchNorm dislikes size-1 batches), and exposes .x/.y/.g/.device/.on_gpu.
     """
 
-    def __init__(self, x, y, g, batch_size: int):
+    def __init__(self, x, y, g, batch_size: int, seed: int = 42, num_classes: int | None = None):
         self.x, self.y, self.g = x, y, g
-        self.batch_size = batch_size
+        self.batch_size = int(batch_size)
+        self.device = x.device
+        self.on_gpu = x.device.type == "cuda"
+        self.num_classes = (
+            int(num_classes)
+            if num_classes is not None
+            else (int(y.max().item()) + 1 if y.numel() else 0)
+        )
+        self.generator = torch.Generator(device="cpu")
+        self.generator.manual_seed(int(seed))
+        rem = len(self.y) % self.batch_size
+        self._drop_last = rem == 1
 
     def __len__(self):
-        return len(self.y) // self.batch_size
+        if self._drop_last:
+            return len(self.y) // self.batch_size
+        return math.ceil(len(self.y) / self.batch_size)
 
     def __iter__(self):
-        order = torch.randperm(len(self.y), device=self.y.device)
-        for i in range(len(self)):
+        order = torch.randperm(len(self.y), generator=self.generator)
+        if self.on_gpu:
+            order = order.to(self.device)
+        n_batches = len(self)
+        for i in range(n_batches):
             idx = order[i * self.batch_size : (i + 1) * self.batch_size]
             yield (self.x[idx], self.y[idx], self.g[idx]) if self.g is not None else (self.x[idx], self.y[idx])
 
@@ -453,31 +469,35 @@ def _merge_torch_loaders(train_loader: DataLoader, val_loader: DataLoader) -> Da
     )
 
 
-def _merge_tensor_loaders(train_loader, val_loader) -> MergedTensorLoader:
+def _merge_tensor_loaders(train_loader, val_loader, seed: int = 42) -> MergedTensorLoader:
     xt, yt, *restt = _loader_tensors(train_loader)
     xv, yv, *restv = _loader_tensors(val_loader)
     device = xt.device
-    
 
     x = torch.cat([xt, xv.to(device)])
     y = torch.cat([yt.view(-1), yv.view(-1).to(device)])
-    
+
     isG = bool(restt and restv)
     if isG:
         gt, gv = restt[0], restv[0]
         g = torch.cat([gt, gv.to(device)])
 
     batch_size = getattr(train_loader, "batch_size", None) or len(next(iter(train_loader))[1])
+    num_classes = getattr(train_loader, "num_classes", None)
     print(f"Merged train+val: {len(y)} samples, batch_size={batch_size}, device={device}")
-    
-    return MergedTensorLoader(x, y, g, int(batch_size)) if isG else MergedTensorLoader(x, y, None, int(batch_size))
+
+    return (
+        MergedTensorLoader(x, y, g, int(batch_size), seed=seed, num_classes=num_classes)
+        if isG
+        else MergedTensorLoader(x, y, None, int(batch_size), seed=seed, num_classes=num_classes)
+    )
 
 
-def merge_loaders(train_loader, val_loader):
-    """Merge train and val into one training loader."""
+def merge_loaders(train_loader, val_loader, seed: int = 42):
+    """Merge train and val into one deterministically shuffled training loader."""
     if isinstance(train_loader, DataLoader) and isinstance(val_loader, DataLoader):
         return _merge_torch_loaders(train_loader, val_loader)
-    return _merge_tensor_loaders(train_loader, val_loader)
+    return _merge_tensor_loaders(train_loader, val_loader, seed=seed)
 
 
 def refit_spectral_statistics(model, loader) -> None:
