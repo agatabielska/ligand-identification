@@ -7,8 +7,19 @@ from concurrent.futures import ThreadPoolExecutor, wait, as_completed
 from sklearn.model_selection import StratifiedGroupKFold
 from typing import List, Tuple
 from pathlib import Path
+import csv
 import numpy as np
 import argparse
+
+
+def load_ligand_mapping(file_path: Path = Path("data/ligand_mapping.csv")) -> dict[str, str]:
+    """Load ligand mappings from a two-column CSV into a dictionary."""
+    if not file_path.exists():
+        raise ValueError(f"Ligand mapping file not found: {file_path}")
+    with file_path.open(newline="") as csv_file:
+        rows = csv.reader(csv_file)
+        next(rows, None)  # Skip the header row.
+        return {row[0]: row[1] for row in rows if len(row) >= 2}
 
 
 def extract_pdb_id(file_path: Path) -> str:
@@ -19,16 +30,18 @@ def extract_pdb_id(file_path: Path) -> str:
 def load_folders(folder_paths: list[Path]) -> Tuple[List[Path], List[str], List[str]]:
     """
     Load all NPZ files from the given folders which are ligand classes, and extracts molecule IDs from filenames.
-    Returns three parallel lists: file paths, ligand class labels, and molecule IDs (PDB IDs) for stratified group splitting.
+    Returns three parallel lists: file paths, ligand class labels, and protein IDs (PDB IDs) for stratified group splitting.
     """
 
     for folder_path in folder_paths:
         if not folder_path.exists():
             raise ValueError(f"Folder not found: {folder_path}")
+        
+    ligand_mapping = load_ligand_mapping()
 
-    all_files_paths:  List[Path] = []
-    ligand_names: List[str]  = []
-    pdb_ids: List[str]  = []
+    file_paths:  List[Path] = []
+    labels: List[str]  = []
+    protein_ids: List[str]  = []
 
     for folder_path in folder_paths:
         for ligand_dir in sorted(folder_path.iterdir()):
@@ -36,11 +49,12 @@ def load_folders(folder_paths: list[Path]) -> Tuple[List[Path], List[str], List[
                 continue
             ligand_name = ligand_dir.name
             for f in sorted(ligand_dir.glob("*.npz")):
-                all_files_paths.append(f)
-                ligand_names.append(ligand_name)
-                pdb_ids.append(extract_pdb_id(f))
+                file_paths.append(f)
+                label = ligand_mapping.get(ligand_name, ligand_name)
+                labels.append(label)
+                protein_ids.append(extract_pdb_id(f))
 
-    return all_files_paths, ligand_names, pdb_ids
+    return file_paths, labels, protein_ids
 
 
 def stratified_group_split(
@@ -111,7 +125,11 @@ def stratified_group_split(
     intersection = train_classes & val_classes & test_classes
     union = train_classes | val_classes | test_classes
     if len(intersection) < len(union):
-        # Remove classes that are not in the intersection from ligand_groups.txt
+        retained_ligands = {
+            file_path.parent.name
+            for file_path, label in zip(files, labels)
+            if file_path.parent.name != "rare" and label in intersection
+        }
         ligand_groups_path = Path("data/ligand_groups.txt")
         if not ligand_groups_path.exists():
             raise ValueError(f"ligand_groups.txt not found at {ligand_groups_path}")
@@ -121,11 +139,14 @@ def stratified_group_split(
                 lines = f.readlines()
             with ligand_groups_path.open("w") as f:
                 for line in lines:
-                    ligand_name = line.split()[0]
-                    if ligand_name in intersection:
+                    ligand_name = line.strip()
+                    if ligand_name in retained_ligands:
                         f.write(line)
                         counter += 1
-            print(f"Removed {len(union) - len(intersection)} classes from ligand_groups.txt, kept {counter} classes that are present in all splits.")
+            print(
+                f"Removed {len(union) - len(intersection)} classes from ligand_groups.txt, "
+                f"kept {counter} ligand codes for {len(intersection)} split classes."
+            )
         # Run filter_cryoem_classes.sh to remove files from classes that are not in the intersection
         print("Running filter_cryoem_classes.sh to remove files from classes that are not in the intersection...")
         filter_script = Path("src/scripts/filter_cryoem_classes.sh")
@@ -244,12 +265,6 @@ if __name__ == "__main__":
         help="Path to the output folder where preprocessed data will be saved.",
     )
     parser.add_argument(
-        "--filtered-output-folder",
-        type=str,
-        default=None,
-        help="Writable directory for the filtered intermediate dataset.",
-    )
-    parser.add_argument(
         "--n-splits",
         type=int,
         default=5,
@@ -281,32 +296,23 @@ if __name__ == "__main__":
         raise ValueError(f"filter_cryoem_classes.sh not found at {filter_script}")
     else:
         import subprocess
-        filter_args = ["bash", str(filter_script), args.raw_data_dir]
-        if args.filtered_output_folder:
-            filter_args.append(args.filtered_output_folder)
-        subprocess.run(filter_args, check=True)
+        subprocess.run(["bash", str(filter_script), args.raw_data_dir], check=True)
         print("Finished running filter_cryoem_classes.sh.")
         
-    raw_data_dir = Path(args.raw_data_dir)
-    if raw_data_dir.is_absolute():
-        filtered_data_dir = Path(
-            args.filtered_output_folder or f"{raw_data_dir}_filtered"
-        )
-    else:
-        filtered_data_dir = Path(f"data/filtered_{args.raw_data_dir}")
+    filtered_data_dir = Path(f"data/filtered_{args.raw_data_dir}")
     if not filtered_data_dir.exists():
         raise ValueError(f"Filtered data directory not found: {filtered_data_dir}. Please run filter_cryoem_classes.sh to create it.")
 
     # Load all files into flat lists
-    all_files, all_labels, all_groups = load_folders([filtered_data_dir])
+    all_files, all_labels, all_proteins = load_folders([filtered_data_dir])
     print(f"Total files   : {len(all_files)}")
     print(f"Total classes : {len(set(all_labels))}")
-    print(f"Unique PDB IDs: {len(set(all_groups))}")
+    print(f"Unique PDB IDs: {len(set(all_proteins))}")
 
     # Splits into train/val/test with stratification by ligand class and grouping by PDB ID
     train_files, train_labels, val_files, val_labels, test_files, test_labels = \
         stratified_group_split(
-            all_files, all_labels, all_groups,
+            all_files, all_labels, all_proteins,
             n_splits=args.n_splits,
             random_state=args.random_state,
         )
