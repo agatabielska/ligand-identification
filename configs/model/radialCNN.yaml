@@ -1,10 +1,11 @@
 type: radialCNN
-n_pos: 3
-n_neg: 0
 in_channels: 3
+kernel_size: 3
+
+learning_rate: 3e-3
+weight_decay: 5e-2
+shell_dim: 3
+latent_dim: 8
 hidden_channels: [32, 64, 64, 128]
 classifier_hidden: [512]
 n_shells: 3
-kernel_size: 3
-learning_rate: 3e-3
-weight_decay: 5e-2

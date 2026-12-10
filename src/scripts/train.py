@@ -47,8 +47,8 @@ def build_radialCNN_training(cfg: DictConfig):
     train_loader, validation_loader, test_loader = build_data(cfg, "radialCNN")
     model_cfg, train_cfg = cfg.model, cfg.train
     model = RadialShellCNN1d(
-        n_pos=model_cfg.n_pos,
-        n_neg=model_cfg.n_neg,
+        shell_dim=model_cfg.shell_dim,
+        latent_dim=model_cfg.latent_dim,
         in_channels=model_cfg.in_channels,
         hidden_channels=model_cfg.hidden_channels,
         classifier_hidden=model_cfg.classifier_hidden,

@@ -341,7 +341,7 @@ def _create_study(args, output_dir: Path) -> optuna.Study:
         load_if_exists=True,
         direction=args.direction,
         sampler=optuna.samplers.TPESampler(seed=args.seed),
-        pruner=optuna.pruners.MedianPruner(n_startup_trials=3, n_warmup_steps=3),
+        pruner=optuna.pruners.MedianPruner(n_startup_trials=3, n_warmup_steps=10),
     )
 
 

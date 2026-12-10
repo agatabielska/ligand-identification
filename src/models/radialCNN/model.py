@@ -21,26 +21,23 @@ class ScalarShell(nn.Module):
     Learnable scalar features on a shell of radius r.
 
     Holds `n_points` learnable points on the unit sphere of the
-    (n_pos + n_neg)-dimensional feature space (not the kernel's 1-D axis; r is
-    the only link between the two). For each point v it evaluates the quadratic
-    form vᵀ·G·v at radius r, with G = diag(+1 x n_pos, -1 x n_neg), and maps it
-    through a signed Gaussian of width sigma.
+    (shell_dim)-dimensional feature space (not the kernel's 1-D axis; r is
+    the only link between the two). For each point, the scalar feature is
+    s = sgn(r²) · exp(-|r²| / (2σ²)), where σ is a learnable parameter. The unit vectors and scalars are
+    concatenated to form a feature vector of shape (n_points, 1 + shell_dim).
     """
 
     def __init__(
-        self, n_pos: int, n_neg: int, n_points: int = 64, learnable_sigma: bool = True
+        self, shell_dim: int, n_points: int = 64, learnable_sigma: bool = True
     ):
         """
         Args:
-            n_pos: Number of +1 entries on the diagonal of the metric G
-            n_neg: Number of -1 entries on the diagonal of the metric G
+            shell_dim: Dimensionality of learnable points on the unit sphere
             n_points: Number of learnable points on the unit sphere
             learnable_sigma: Whether sigma is a parameter (otherwise a fixed buffer)
         """
         super().__init__()
-        self.n_pos = n_pos
-        self.n_neg = n_neg
-        self.dim = n_pos + n_neg
+        self.shell_dim = shell_dim
         self.n_points = n_points
 
         # Learnable sigma parameter
@@ -50,58 +47,56 @@ class ScalarShell(nn.Module):
             self.register_buffer("sigma", torch.empty(1).uniform_(0.4, 0.6))
 
         # Learnable sampling points on unit sphere (normalized during forward)
-        self.sampling_points = nn.Parameter(torch.randn(n_points, self.dim))
+        self.sampling_points = nn.Parameter(torch.randn(n_points, self.shell_dim))
 
-    def forward(self, metric: torch.Tensor, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, r: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            metric: Diagonal metric G of shape (dim, dim), dim = n_pos + n_neg
             r: Radius of the shell (a 0-d tensor taken from the learnable radii)
 
         Returns:
-            s: Scalar feature at each point (n_points,)
-            v: Unit-norm points (n_points, dim); not scaled by r
+            sv: Tensor of shape (n_points, 1 + shell_dim) containing the scalar and unit vector at each point on the shell.
         """
         # Normalize sampling points to unit sphere
-        v = F.normalize(self.sampling_points, dim=-1)
+        v = F.normalize(self.sampling_points, dim=-1) # Unit-norm points on the shell (n_points, shell_dim)
 
-        # Quadratic form vᵀ·G·v (G = metric) for each unit-norm point.
-        # Equals 1 everywhere when n_neg == 0; otherwise lies in [-1, 1].
-        form_unit = torch.einsum("ni,ij,nj->n", v, metric, v)
-        form_shell = r**2 * form_unit  # Scale by radius squared
+        r_sq = r**2
 
-        # s = sgn(form_shell) · exp(-|form_shell| / (2σ²))
-        s = torch.sign(form_shell) * torch.exp(
-            -torch.abs(form_shell) / (2 * self.sigma**2)
-        )
+        # s = sgn(r_sq) · exp(-|r_sq| / (2σ²))
+        s = torch.sign(r_sq) * torch.exp(
+            -torch.abs(r_sq) / (2 * self.sigma**2)
+        ) # Scalar feature depending on the radius
+        
+        s_expanded = s.expand(self.n_points) # (n_points,) Expand to match the number of points on the shell
+        sv = torch.cat([s_expanded.unsqueeze(-1), v], dim=-1)  # (n_points, 1 + shell_dim)
 
-        return s, v
+        return sv 
 
 
 class AmplitudeMLP(nn.Module):
     """MLP mapping a feature vector to one amplitude per (output, input) channel pair."""
 
-    def __init__(self, feature_dim: int, c_in: int, c_out: int, hidden_dim: int = 64):
+    def __init__(self, latent_dim: int, c_in: int, c_out: int, kernel_hidden_dim: int = 64):
         """
         Args:
-            feature_dim: Width of the feature vectors (input)
+            latent_dim: Width of the feature vectors (input)
             c_in: Input channels
             c_out: Output channels
-            hidden_dim: Hidden layer dimension
+            kernel_hidden_dim: Hidden width of the MLP
         """
         super().__init__()
         self.c_in = c_in
         self.c_out = c_out
         self.mlp = nn.Sequential(
-            nn.Linear(feature_dim, hidden_dim), nn.LayerNorm(hidden_dim), nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.LayerNorm(hidden_dim), nn.GELU(),
-            nn.Linear(hidden_dim, c_out * c_in),
+            nn.Linear(latent_dim, kernel_hidden_dim), nn.LayerNorm(kernel_hidden_dim), nn.GELU(),
+            nn.Linear(kernel_hidden_dim, kernel_hidden_dim), nn.LayerNorm(kernel_hidden_dim), nn.GELU(),
+            nn.Linear(kernel_hidden_dim, c_out * c_in),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            x: Feature vectors (..., feature_dim)
+            x: Feature vectors (..., latent_dim)
         Returns:
             Per-channel-pair features (..., c_out, c_in)
         """
@@ -114,49 +109,45 @@ class RadialShellKernel1d(nn.Module):
 
     For each of the `n_shells` shells (learned radius r_s):
       1. ScalarShell gives a scalar and a unit vector at each shell point; an MLP
-         embeds each (scalar, vector) pair as a `feature_dim` vector, and the
+         embeds each (scalar, vector) pair as a `latent_dim` vector, and the
          embeddings are averaged over the points.
-      2. ChannelMixMLP turns that vector into features of shape
-         (c_out, c_in).
-      3. These are multiplied by a Gaussian ring over the kernel offsets,
-         exp(-(|offset| - r_s)² / (2 w_s²)) with fixed width w_s = 0.5 + 0.2·s,
-         and by a learnable per-shell weight.
+      2. AmplitudeMLP maps the averaged embedding to a (c_out, c_in) amplitude matrix.
+      3. These are multiplied by a Gaussian ring centered at r_s and summed over the shells.
     The shell contributions are summed and a pointwise head (`kernel_head`)
     transforms the result. The kernel does not depend on the input.
     """
 
     def __init__(
         self,
-        n_pos: int,
-        n_neg: int,
+        shell_dim: int,
+        latent_dim: int,
         c_in: int,
         c_out: int,
         n_shells: int,
         kernel_size: int = 3,
         n_points: int = 64,
-        hidden_dim: int = 64,
+        kernel_hidden_dim: int = 64,
     ):
         """
         Args:
-            n_pos: Number of +1 entries on the diagonal of the metric used by ScalarShell
-            n_neg: Number of -1 entries on the diagonal of that metric
+            shell_dim: Dimensionality of the unit sphere used by ScalarShell
+            latent_dim: Width of the latent feature vectors
             c_in: Input channels
             c_out: Output channels
             n_shells: Number of radial shells
             kernel_size: Spatial kernel size
             n_points: Points per shell
-            hidden_dim: Hidden width of the embedders and ChannelMixMLPs
+            kernel_hidden_dim: Hidden width of the kernel generator's networks
         """
         super().__init__()
-        self.n_pos = n_pos
-        self.n_neg = n_neg
+        self.shell_dim = shell_dim
         self.c_in = c_in
         self.c_out = c_out
         self.n_shells = n_shells
         self.kernel_size = kernel_size
 
-        # Width of the latent feature vectors, tied to the number of +1/-1 entries in the metric
-        self.feature_dim = 2 ** (n_pos + n_neg)
+        # Width of the latent feature vectors
+        self.latent_dim = latent_dim
 
         # Learnable radii for each shell
         self.radii = nn.Parameter(torch.linspace(0.5, 2.0, n_shells))
@@ -164,7 +155,7 @@ class RadialShellKernel1d(nn.Module):
         # One ScalarShell per shell
         self.scalar_shells = nn.ModuleList(
             [
-                ScalarShell(n_pos, n_neg, n_points, learnable_sigma=True)
+                ScalarShell(shell_dim, n_points, learnable_sigma=True)
                 for _ in range(n_shells)
             ]
         )
@@ -173,22 +164,18 @@ class RadialShellKernel1d(nn.Module):
         self.embedders = nn.ModuleList(
             [
                 nn.Sequential(
-                    nn.Linear(1 + n_pos + n_neg, hidden_dim),
+                    nn.Linear(1 + shell_dim, kernel_hidden_dim),
                     nn.GELU(),
-                    nn.Linear(hidden_dim, self.feature_dim),
+                    nn.Linear(kernel_hidden_dim, self.latent_dim),
                 )
                 for _ in range(n_shells)
             ]
         )
 
-        # One ChannelMixMLP per shell
+        # One AmplitudeMLP per shell
         self.amplitude_mlps = nn.ModuleList(
-            [AmplitudeMLP(self.feature_dim, c_in, c_out, hidden_dim) for _ in range(n_shells)]
+            [AmplitudeMLP(self.latent_dim, c_in, c_out, kernel_hidden_dim) for _ in range(n_shells)]
         )
-
-        # Diagonal metric G = diag(+1 x n_pos, -1 x n_neg)
-        metric_diag = torch.cat([torch.ones(n_pos), -torch.ones(n_neg)])
-        self.register_buffer("metric", torch.diag(metric_diag))
 
         # Learnable weight for each shell
         self.shell_weights = nn.Parameter(torch.ones(n_shells))
@@ -211,7 +198,7 @@ class RadialShellKernel1d(nn.Module):
         Returns:
             k: Kernel of shape (c_out, c_in, kernel_size)
         """
-        device = self.metric.device
+        device = self.radii.device
 
         # Tap offsets from the kernel center
         offsets = self._kernel_offsets(device)
@@ -229,14 +216,13 @@ class RadialShellKernel1d(nn.Module):
             r = self.radii[shell_idx]
 
             # Scalar and unit vector at each shell point
-            s, v = self.scalar_shells[shell_idx](self.metric, r)  # (n_points,), (n_points, n_pos + n_neg)
+            sv = self.scalar_shells[shell_idx](r)  # (n_points, 1 + shell_dim)
 
             # Embed (scalar, unit vector) pairs as feature vectors
-            sv = torch.cat([s.unsqueeze(-1), v], dim=-1)  # (n_points, 1 + n_pos + n_neg)
-            point_feats = self.embedders[shell_idx](sv)  # (n_points, feature_dim)
+            point_feats = self.embedders[shell_idx](sv)  # (n_points, latent_dim)
 
             # Mean-pool over the shell points
-            shell_feat = point_feats.mean(dim=0)  # (feature_dim,)
+            shell_feat = point_feats.mean(dim=0)  # (latent_dim,)
 
             # Per-(output, input) channel features for this shell
             shell_amp = self.amplitude_mlps[shell_idx](shell_feat)  # (c_out, c_in)
@@ -292,8 +278,8 @@ class RadialShellConv1d(nn.Module):
 
     def __init__(
         self,
-        n_pos: int,
-        n_neg: int,
+        shell_dim: int,
+        latent_dim: int,
         c_in: int,
         c_out: int,
         n_shells: int = 3,
@@ -301,12 +287,12 @@ class RadialShellConv1d(nn.Module):
         stride: int = 1,
         padding: int = 1,
         n_points: int = 64,
-        hidden_dim: int = 64,
+        kernel_hidden_dim: int = 64,
     ):
         """
         Args:
-            n_pos: Number of +1 entries on the diagonal of the metric used by ScalarShell
-            n_neg: Number of -1 entries on the diagonal of that metric
+            shell_dim: Dimensionality of the unit sphere used by ScalarShell
+            latent_dim: Width of the latent feature vectors
             c_in: Input channels
             c_out: Output channels
             n_shells: Number of radial shells
@@ -314,20 +300,24 @@ class RadialShellConv1d(nn.Module):
             stride: Convolution stride
             padding: Padding size
             n_points: Sampling points per shell
-            hidden_dim: Hidden width of the kernel generator's networks
+            kernel_hidden_dim: Hidden width of the kernel generator's networks
         """
         super().__init__()
-        self.n_pos = n_pos
-        self.n_neg = n_neg
+        self.shell_dim = shell_dim
+        self.latent_dim = latent_dim
         self.c_in = c_in
         self.c_out = c_out
+        self.n_shells = n_shells
+        self.kernel_size = kernel_size
+        self.n_points = n_points
+        self.kernel_hidden_dim = kernel_hidden_dim
+        
         self.stride = stride
         self.padding = padding
-        self.kernel_size = kernel_size
 
         # Kernel generator
         self.kernel_gen = RadialShellKernel1d(
-            n_pos, n_neg, c_in, c_out, n_shells, kernel_size, n_points, hidden_dim
+            shell_dim, latent_dim, c_in, c_out, n_shells, kernel_size, n_points, kernel_hidden_dim
         )
 
         # Learnable bias
@@ -362,8 +352,7 @@ class RadialShellCNN1d(pl.LightningModule):
     Input (B, in_channels, L) -> logits (B, num_classes).
 
     Args:
-        n_pos, n_neg: Number of +1 / -1 entries on the diagonal of the metric
-            used inside each ScalarShell
+        shell_dim: Dimensionality of the unit sphere used by ScalarShell
         in_channels: Channels of the input sequence
         hidden_channels: Output channels of each RadialShellConv1d block
         classifier_hidden: Hidden widths of the MLP head
@@ -375,8 +364,8 @@ class RadialShellCNN1d(pl.LightningModule):
     """
     def __init__(
         self,
-        n_pos: int = 3,
-        n_neg: int = 0,
+        shell_dim: int = 3,
+        latent_dim: int = 8,
         in_channels: int = 1,
         hidden_channels: List[int] = [16, 32, 64],
         classifier_hidden: List[int] = [512],
@@ -403,8 +392,8 @@ class RadialShellCNN1d(pl.LightningModule):
         for hidden_c in hidden_channels:
             layers.append(
                 RadialShellConv1d(
-                    n_pos,
-                    n_neg,
+                    shell_dim,
+                    latent_dim,
                     prev_c,
                     hidden_c,
                     n_shells=n_shells,

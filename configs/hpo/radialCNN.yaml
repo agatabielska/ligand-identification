@@ -26,15 +26,16 @@ model.weight_decay:
   log: true
 
 # ---- architecture ---------------------------------------------------------
-model.n_pos:
+model.shell_dim:
   type: int
   low: 2
   high: 4
 
-model.n_neg:
+model.latent_dim:
   type: int
-  low: 0
-  high: 1
+  low: 8
+  high: 32
+  step: 8
 
 model.hidden_channels:
   type: categorical
