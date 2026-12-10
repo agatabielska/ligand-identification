@@ -77,8 +77,9 @@ hpo:
   unfreeze_epoch_max: 25
   backbone_lr_scale_min: 0.001
   backbone_lr_scale_max: 0.3
-  # Warm-start Optuna with prior best loss-optimized head (Trial 24):
-  # Trial 0 = frozen backbones, Trial 1 = unfreeze at epoch 10.
+  # Warm-start Optuna with prior best loss-optimized head (Trial 24) + calibrated MoE:
+  # Trial 0 = exact Trial 24 frozen, Trial 1 = Trial 24 with unfreeze_epoch=10,
+  # Trial 2 = calibrated PoE MoE + uncertainty gating + soft-rank auxiliary loss.
   enqueue_trials:
     - architecture: mlp
       n_hidden_layers: 1
@@ -95,6 +96,12 @@ hpo:
       class_weighting: none
       label_smoothing: 0.0022005254858664227
       unfreeze_backbones: false
+      calibrate_backbones: false
+      fusion_space: logits
+      use_uncertainty_features: false
+      backbone_dropout: 0.0
+      use_soft_rank: false
+      use_mixup: false
     - architecture: mlp
       n_hidden_layers: 1
       hidden_width_0: 82
@@ -112,6 +119,38 @@ hpo:
       unfreeze_backbones: true
       unfreeze_epoch: 10
       backbone_lr_scale: 0.1
+      calibrate_backbones: false
+      fusion_space: logits
+      use_uncertainty_features: false
+      backbone_dropout: 0.0
+      use_soft_rank: false
+      use_mixup: false
+    - architecture: calibrated_moe
+      n_hidden_layers: 1
+      hidden_width_0: 128
+      gate_hidden: 64
+      head_dropout: 0.30
+      weight_decay: 0.0005
+      normalization: LayerNorm
+      activation: GELU
+      learning_rate: 0.0005
+      scheduler: CosineAnnealingLR
+      fusion_temperature: 1.0
+      base_logit_scale: 1.0
+      feature_noise: 0.15
+      class_weighting: none
+      label_smoothing: 0.05
+      unfreeze_backbones: true
+      unfreeze_epoch: 8
+      backbone_lr_scale: 0.05
+      calibrate_backbones: true
+      fusion_space: log_probs
+      backbone_dropout: 0.1
+      use_soft_rank: true
+      soft_rank_weight: 0.08
+      soft_rank_temp: 1.0
+      use_mixup: true
+      mixup_alpha: 0.2
 
 # =============================================================================
 # Reusable spectral backbone presets (YAML anchors)

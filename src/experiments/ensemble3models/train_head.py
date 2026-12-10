@@ -107,6 +107,15 @@ def _ensemble_params_from_cfg(ensemble_cfg: DictConfig) -> dict:
         "scheduler_patience": int(ensemble_cfg.get("scheduler_patience", 2)),
         "fusion_temperature": float(ensemble_cfg.get("fusion_temperature", 1.0)),
         "base_logit_scale": float(ensemble_cfg.get("base_logit_scale", 1.0)),
+        "calibrate_backbones": bool(ensemble_cfg.get("calibrate_backbones", False)),
+        "fusion_space": str(ensemble_cfg.get("fusion_space", "logits")),
+        "use_uncertainty_features": bool(
+            ensemble_cfg.get("use_uncertainty_features", False)
+        ),
+        "backbone_dropout": float(ensemble_cfg.get("backbone_dropout", 0.0)),
+        "soft_rank_weight": float(ensemble_cfg.get("soft_rank_weight", 0.0)),
+        "soft_rank_temp": float(ensemble_cfg.get("soft_rank_temp", 1.0)),
+        "mixup_alpha": float(ensemble_cfg.get("mixup_alpha", 0.0)),
         "epochs": int(ensemble_cfg.epochs),
     }
 

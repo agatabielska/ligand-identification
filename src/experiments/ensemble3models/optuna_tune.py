@@ -270,26 +270,38 @@ def _load_pretrained_backbones(experiment: DictConfig, device):
 def _suggest_head(trial: optuna.Trial, epochs: int, hpo_cfg: DictConfig) -> dict:
     architecture = trial.suggest_categorical(
         "architecture",
-        ["stacked_residual", "mlp", "weighted_fusion", "gated_attention"],
+        [
+            "stacked_residual",
+            "mlp",
+            "weighted_fusion",
+            "gated_attention",
+            "calibrated_moe",
+        ],
     )
     hidden_widths: list[int] = []
+    gate_hidden = 64
     if architecture == "mlp":
         n_layers = trial.suggest_int("n_hidden_layers", 1, 3)
         hidden_widths = [
             trial.suggest_int(f"hidden_width_{i}", 64, 512, log=True)
             for i in range(n_layers)
         ]
-    elif architecture == "stacked_residual":
+    elif architecture in ("stacked_residual", "calibrated_moe"):
         n_layers = trial.suggest_int("n_hidden_layers", 0, 2)
         hidden_widths = [
             trial.suggest_int(f"hidden_width_{i}", 64, 512, log=True)
             for i in range(n_layers)
         ]
+        if architecture == "calibrated_moe":
+            gate_hidden = trial.suggest_int("gate_hidden", 32, 128, log=True)
 
     ls_min = float(hpo_cfg.get("label_smoothing_min", 0.0))
     ls_max = float(hpo_cfg.get("label_smoothing_max", 0.15))
     unfreeze_min = int(hpo_cfg.get("unfreeze_epoch_min", 0))
-    unfreeze_max = min(int(hpo_cfg.get("unfreeze_epoch_max", max(1, epochs // 2))), max(0, epochs - 1))
+    unfreeze_max = min(
+        int(hpo_cfg.get("unfreeze_epoch_max", max(1, epochs // 2))),
+        max(0, epochs - 1),
+    )
     scale_min = float(hpo_cfg.get("backbone_lr_scale_min", 1e-3))
     scale_max = float(hpo_cfg.get("backbone_lr_scale_max", 0.3))
 
@@ -305,9 +317,32 @@ def _suggest_head(trial: optuna.Trial, epochs: int, hpo_cfg: DictConfig) -> dict
         unfreeze_epoch = None
         backbone_lr_scale = 0.0
 
+    calibrate_backbones = trial.suggest_categorical("calibrate_backbones", [False, True])
+    fusion_space = trial.suggest_categorical("fusion_space", ["logits", "log_probs"])
+    use_uncertainty_features = (
+        True
+        if architecture == "calibrated_moe"
+        else trial.suggest_categorical("use_uncertainty_features", [False, True])
+    )
+    backbone_dropout = trial.suggest_float("backbone_dropout", 0.0, 0.25)
+
+    use_soft_rank = trial.suggest_categorical("use_soft_rank", [False, True])
+    if use_soft_rank:
+        soft_rank_weight = trial.suggest_float("soft_rank_weight", 0.02, 0.4, log=True)
+        soft_rank_temp = trial.suggest_float("soft_rank_temp", 0.5, 2.0)
+    else:
+        soft_rank_weight = 0.0
+        soft_rank_temp = 1.0
+
+    use_mixup = trial.suggest_categorical("use_mixup", [False, True])
+    mixup_alpha = (
+        trial.suggest_float("mixup_alpha", 0.1, 0.4) if use_mixup else 0.0
+    )
+
     return {
         "architecture": architecture,
         "hidden_widths": hidden_widths,
+        "gate_hidden": gate_hidden,
         "head_dropout": trial.suggest_float("head_dropout", 0.1, 0.6),
         "weight_decay": trial.suggest_float("weight_decay", 1e-5, 1e-1, log=True),
         "normalization": trial.suggest_categorical(
@@ -329,6 +364,15 @@ def _suggest_head(trial: optuna.Trial, epochs: int, hpo_cfg: DictConfig) -> dict
         "unfreeze_backbones": unfreeze_backbones,
         "unfreeze_epoch": unfreeze_epoch,
         "backbone_lr_scale": backbone_lr_scale,
+        "calibrate_backbones": calibrate_backbones,
+        "fusion_space": fusion_space,
+        "use_uncertainty_features": use_uncertainty_features,
+        "backbone_dropout": backbone_dropout,
+        "use_soft_rank": use_soft_rank,
+        "soft_rank_weight": soft_rank_weight,
+        "soft_rank_temp": soft_rank_temp,
+        "use_mixup": use_mixup,
+        "mixup_alpha": mixup_alpha,
         "epochs": epochs,
     }
 
@@ -867,7 +911,7 @@ def _final_head_params(study: optuna.Study) -> tuple[dict, list[float] | None]:
             f"is missing final-head parameters: {', '.join(missing_params)}."
         )
 
-    if params["architecture"] in ("mlp", "stacked_residual"):
+    if params["architecture"] in ("mlp", "stacked_residual", "calibrated_moe"):
         n_layers = int(params.get("n_hidden_layers", 0))
         width_keys = sorted(
             (key for key in params if key.startswith("hidden_width_")),
@@ -881,6 +925,26 @@ def _final_head_params(study: optuna.Study) -> tuple[dict, list[float] | None]:
         params["hidden_widths"] = tuple(int(params.pop(key)) for key in width_keys)
     else:
         params["hidden_widths"] = ()
+
+    params["gate_hidden"] = int(params.get("gate_hidden", 64))
+    params["calibrate_backbones"] = bool(params.get("calibrate_backbones", False))
+    params["fusion_space"] = str(params.get("fusion_space", "logits"))
+    params["use_uncertainty_features"] = bool(
+        params.get("use_uncertainty_features", params["architecture"] == "calibrated_moe")
+    )
+    params["backbone_dropout"] = float(params.get("backbone_dropout", 0.0))
+
+    if bool(params.get("use_soft_rank", False)):
+        params["soft_rank_weight"] = float(params["soft_rank_weight"])
+        params["soft_rank_temp"] = float(params.get("soft_rank_temp", 1.0))
+    else:
+        params["soft_rank_weight"] = 0.0
+        params["soft_rank_temp"] = 1.0
+
+    if bool(params.get("use_mixup", False)):
+        params["mixup_alpha"] = float(params["mixup_alpha"])
+    else:
+        params["mixup_alpha"] = 0.0
 
     unfreeze_backbones = bool(params.get("unfreeze_backbones", False))
     if unfreeze_backbones:

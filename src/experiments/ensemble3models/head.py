@@ -97,7 +97,11 @@ class SynchronizedEnsembleLoader:
                     x = x.to(device, non_blocking=True)
                     g = g.to(device, non_blocking=True) if g is not None else None
                 sources.append((x, g))
-            y_idx = batch_indices_cpu.to(self.y.device) if self.y.device.type == "cuda" else batch_indices_cpu
+            y_idx = (
+                batch_indices_cpu.to(self.y.device)
+                if self.y.device.type == "cuda"
+                else batch_indices_cpu
+            )
             yield tuple(sources), self.y[y_idx].to(self.device)
 
 
@@ -121,8 +125,51 @@ def _zero_init_final_linear(module: nn.Module | None) -> None:
             nn.init.zeros_(last_linear.bias)
 
 
+def soft_rank_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    """Smooth pairwise sigmoid surrogate of true-class rank.
+
+    Penalizes every competing class c != y that scores close to or above the true
+    class logit, directly targeting lower mean rank alongside Cross-Entropy.
+    """
+    num_classes = logits.size(1)
+    if num_classes <= 1:
+        return logits.new_tensor(0.0)
+    targets = targets.view(-1)
+    true_logits = logits.gather(1, targets.unsqueeze(1))  # (B, 1)
+    diffs = (logits - true_logits) / max(float(temperature), 1e-4)
+    # Exclude the diagonal (c == y where sigmoid(0) = 0.5).
+    mask = torch.ones_like(diffs, dtype=torch.bool)
+    mask.scatter_(1, targets.unsqueeze(1), False)
+    pairwise = torch.sigmoid(diffs) * mask.to(diffs.dtype)
+    return pairwise.sum(dim=1).mean() / float(num_classes - 1)
+
+
+def _uncertainty_descriptors(calibrated_logits: torch.Tensor) -> torch.Tensor:
+    """Compute per-backbone uncertainty descriptors from calibrated logits (M, B, C).
+
+    Returns shape ``(B, 3 * M)`` containing for each backbone:
+      - normalized Shannon entropy ``H(p) / log(C)``
+      - top-1 confidence ``max(p)``
+      - top-1 minus top-2 probability margin
+    """
+    num_classes = calibrated_logits.size(-1)
+    probs = F.softmax(calibrated_logits, dim=-1)
+    log_probs = F.log_softmax(calibrated_logits, dim=-1)
+    entropy = -(probs * log_probs).sum(dim=-1) / math.log(max(num_classes, 2))  # (M, B)
+    top2 = probs.topk(min(2, num_classes), dim=-1).values
+    top1 = top2[..., 0]
+    margin = top2[..., 0] - top2[..., 1] if top2.size(-1) > 1 else top1
+    stats = torch.stack([entropy, top1, margin], dim=-1)  # (M, B, 3)
+    return stats.permute(1, 0, 2).reshape(calibrated_logits.size(1), -1)  # (B, 3*M)
+
+
 class EnsembleHead(nn.Module):
-    """Unified ensemble head supporting frozen and unfrozen backbones."""
+    """Unified ensemble head supporting frozen/unfrozen backbones, calibration,
+    Product-of-Experts fusion, uncertainty-aware MoE, and modality dropout."""
 
     def __init__(
         self,
@@ -132,17 +179,41 @@ class EnsembleHead(nn.Module):
     ) -> None:
         super().__init__()
         self.backbones = nn.ModuleList(list(backbones))
+        self.num_models = len(self.backbones)
         self.num_classes = int(num_classes)
         self.params = dict(params)
         self.feature_noise = float(self.params.get("feature_noise", 0.2))
+        self.backbone_dropout = float(self.params.get("backbone_dropout", 0.0))
         self.architecture = str(self.params.get("architecture", "stacked_residual"))
         self.fusion_temperature = float(self.params.get("fusion_temperature", 1.0))
         self.base_logit_scale = float(self.params.get("base_logit_scale", 1.0))
+        self.fusion_space = str(self.params.get("fusion_space", "logits"))
+        if self.fusion_space not in ("logits", "log_probs"):
+            raise ValueError(
+                f"fusion_space must be 'logits' or 'log_probs', got {self.fusion_space!r}"
+            )
+        self.calibrate_backbones = bool(self.params.get("calibrate_backbones", False))
+        self.use_uncertainty_features = bool(
+            self.params.get("use_uncertainty_features", False)
+            or self.architecture == "calibrated_moe"
+        )
 
-        feature_size = sum(
+        # Learnable per-backbone positive temperatures & output calibration temperature.
+        if self.calibrate_backbones:
+            self.backbone_log_temps = nn.Parameter(torch.zeros(self.num_models))
+            self.output_log_temp = nn.Parameter(torch.zeros(1))
+        else:
+            self.backbone_log_temps = None
+            self.output_log_temp = None
+
+        self.backbone_feature_dims = [
             model.net.d_in + (model.glob_dim if model.global_columns else 0)
             for model in self.backbones
-        )
+        ]
+        feature_size = sum(self.backbone_feature_dims)
+        self.uncertainty_dim = 3 * self.num_models if self.use_uncertainty_features else 0
+        head_in_dim = feature_size + self.uncertainty_dim
+
         dropout = float(self.params.get("head_dropout", 0.2))
         act_name = str(self.params.get("activation", "GELU"))
         activation = {"ReLU": nn.ReLU, "GELU": nn.GELU, "SiLU": nn.SiLU}[act_name]
@@ -162,28 +233,56 @@ class EnsembleHead(nn.Module):
 
         if self.architecture == "weighted_fusion":
             self.fusion_weights = nn.Parameter(
-                torch.full((len(self.backbones),), 1.0 / len(self.backbones))
+                torch.full((self.num_models,), 1.0 / self.num_models)
             )
+            res_in = self.num_classes + self.uncertainty_dim
             self.residual = nn.Sequential(
                 nn.Dropout(dropout),
-                make_norm(self.num_classes),
-                nn.Linear(self.num_classes, self.num_classes),
+                make_norm(res_in),
+                nn.Linear(res_in, self.num_classes),
             )
         elif self.architecture == "gated_attention":
             self.gate = nn.Sequential(
-                make_norm(feature_size),
-                nn.Linear(feature_size, len(self.backbones)),
+                make_norm(head_in_dim),
+                nn.Linear(head_in_dim, self.num_models),
             )
             self.residual = nn.Sequential(
                 nn.Dropout(dropout),
-                nn.Linear(feature_size, self.num_classes),
+                nn.Linear(head_in_dim, self.num_classes),
             )
+        elif self.architecture == "calibrated_moe":
+            gate_hidden = int(self.params.get("gate_hidden", 64))
+            self.gate = nn.Sequential(
+                make_norm(head_in_dim),
+                nn.Dropout(dropout),
+                nn.Linear(head_in_dim, gate_hidden),
+                activation(),
+                nn.Linear(gate_hidden, self.num_models),
+            )
+            widths = tuple(
+                self.params.get("hidden_widths", self.params.get("head_widths", (128,)))
+            )
+            layers: list[nn.Module] = [make_norm(head_in_dim), nn.Dropout(dropout)]
+            previous = head_in_dim
+            for width in widths:
+                width = int(width)
+                layers.extend(
+                    [
+                        nn.Linear(previous, width),
+                        make_norm(width),
+                        activation(),
+                        nn.Dropout(dropout),
+                    ]
+                )
+                previous = width
+            layers.append(nn.Linear(previous, self.num_classes))
+            self.correction = nn.Sequential(*layers)
         elif self.architecture in ("mlp", "stacked_residual"):
             widths = tuple(
                 self.params.get("hidden_widths", self.params.get("head_widths", ()))
             )
-            layers: list[nn.Module] = [make_norm(feature_size), nn.Dropout(dropout)]
-            previous = feature_size
+            layers = [make_norm(head_in_dim), nn.Dropout(dropout)]
+            previous = head_in_dim
             for width in widths:
                 width = int(width)
                 layers.extend(
@@ -200,7 +299,7 @@ class EnsembleHead(nn.Module):
         else:
             raise ValueError(
                 f"Unknown head architecture {self.architecture!r}; expected one of "
-                "stacked_residual, mlp, weighted_fusion, gated_attention."
+                "stacked_residual, mlp, weighted_fusion, gated_attention, calibrated_moe."
             )
 
         _zero_init_final_linear(self.residual)
@@ -212,8 +311,9 @@ class EnsembleHead(nn.Module):
 
     def head_parameters(self) -> list[nn.Parameter]:
         params: list[nn.Parameter] = []
-        if self.fusion_weights is not None:
-            params.append(self.fusion_weights)
+        for param in (self.fusion_weights, self.backbone_log_temps, self.output_log_temp):
+            if param is not None:
+                params.append(param)
         for module in (self.gate, self.residual, self.correction):
             if module is not None:
                 params.extend(module.parameters())
@@ -233,7 +333,8 @@ class EnsembleHead(nn.Module):
         values = (values - model.global_mean) / model.global_std
         return values[:, model.global_columns]
 
-    def forward(self, sources):
+    def extract_backbone_outputs(self, sources) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Run all backbones and return ``(per_backbone_features, stacked_logits)``."""
         features, logits = [], []
         grad_enabled = self._backbones_trainable and self.training
         with torch.set_grad_enabled(grad_enabled):
@@ -243,29 +344,130 @@ class EnsembleHead(nn.Module):
                     encoded = encoded.detach()
                 features.append(encoded)
                 logits.append(model.head(encoded))
+        return features, torch.stack(logits, dim=0)  # (M, B, C)
+
+    def _apply_backbone_dropout(
+        self,
+        features: list[torch.Tensor],
+        stacked_logits: torch.Tensor,
+    ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor | None]:
+        """Modality/backbone dropout: randomly drop backbones per sample while keeping >=1 active."""
+        if not (self.training and self.backbone_dropout > 0.0 and self.num_models > 1):
+            return features, stacked_logits, None
+        bsz = stacked_logits.size(1)
+        device = stacked_logits.device
+        keep = torch.rand(self.num_models, bsz, device=device) >= self.backbone_dropout
+        # Guarantee at least one backbone survives for every sample.
+        none_kept = ~keep.any(dim=0)
+        if none_kept.any():
+            forced = torch.randint(0, self.num_models, (bsz,), device=device)
+            keep[forced, torch.arange(bsz, device=device)] |= none_kept
+        keep_f = keep.to(stacked_logits.dtype)  # (M, B)
+        scale = self.num_models / keep_f.sum(dim=0, keepdim=True).clamp_min(1.0)
+        masked_features = [
+            feat * (keep_f[m] * scale[0]).unsqueeze(-1)
+            for m, feat in enumerate(features)
+        ]
+        return masked_features, stacked_logits, keep_f
+
+    def forward_from_extracted(
+        self,
+        features: list[torch.Tensor],
+        stacked_logits: torch.Tensor,
+        mix_perm: torch.Tensor | None = None,
+        mix_lam: float | None = None,
+    ) -> torch.Tensor:
+        features, stacked_logits, keep_mask = self._apply_backbone_dropout(
+            features, stacked_logits
+        )
+
+        # Optional per-backbone learnable temperature scaling before fusion.
+        if self.backbone_log_temps is not None:
+            temps = torch.exp(self.backbone_log_temps.clamp(-2.5, 2.5)).view(-1, 1, 1)
+            cal_logits = stacked_logits / temps
+        else:
+            cal_logits = stacked_logits
+
+        # Compute uncertainty stats from calibrated logits BEFORE fusion space conversion.
+        uncertainty = (
+            _uncertainty_descriptors(cal_logits)
+            if self.use_uncertainty_features
+            else None
+        )
+
+        # Fusion space: raw logits vs log-probabilities (Product of Experts).
+        if self.fusion_space == "log_probs":
+            fused_inputs = F.log_softmax(cal_logits, dim=-1)
+        else:
+            fused_inputs = cal_logits
 
         concat_features = torch.cat(features, dim=-1)
-        stacked_logits = torch.stack(logits)
         if self.training and self.feature_noise > 0:
             std = concat_features.std(dim=0, keepdim=True)
             concat_features = concat_features + (
                 self.feature_noise * std * torch.randn_like(concat_features)
             )
 
+        # Optional manifold mixup on concatenated features, fused inputs, and uncertainty.
+        if mix_perm is not None and mix_lam is not None:
+            concat_features = mix_lam * concat_features + (1.0 - mix_lam) * concat_features[mix_perm]
+            fused_inputs = mix_lam * fused_inputs + (1.0 - mix_lam) * fused_inputs[:, mix_perm, :]
+            if uncertainty is not None:
+                uncertainty = mix_lam * uncertainty + (1.0 - mix_lam) * uncertainty[mix_perm]
+
+        head_input = (
+            torch.cat([concat_features, uncertainty], dim=-1)
+            if uncertainty is not None
+            else concat_features
+        )
+
         if self.architecture == "weighted_fusion":
             assert self.fusion_weights is not None and self.residual is not None
             weights = torch.softmax(self.fusion_weights / self.fusion_temperature, dim=0)
-            base = torch.einsum("m,mbc->bc", weights, stacked_logits) * self.base_logit_scale
-            return base + self.residual(base)
-
-        if self.architecture == "gated_attention":
+            if keep_mask is not None:
+                w = weights.unsqueeze(1) * keep_mask  # (M, B)
+                w = w / w.sum(dim=0, keepdim=True).clamp_min(1e-8)
+                base = torch.einsum("mb,mbc->bc", w, fused_inputs) * self.base_logit_scale
+            else:
+                base = torch.einsum("m,mbc->bc", weights, fused_inputs) * self.base_logit_scale
+            res_in = (
+                torch.cat([base, uncertainty], dim=-1)
+                if uncertainty is not None
+                else base
+            )
+            out = base + self.residual(res_in)
+        elif self.architecture == "gated_attention":
             assert self.gate is not None and self.residual is not None
-            gates = torch.softmax(self.gate(concat_features), dim=-1)
-            base = torch.einsum("bm,mbc->bc", gates, stacked_logits) * self.base_logit_scale
-            return base + self.residual(concat_features)
+            gate_logits = self.gate(head_input) / self.fusion_temperature  # (B, M)
+            if keep_mask is not None:
+                gate_logits = gate_logits.masked_fill(keep_mask.t() == 0, -1e9)
+            gates = torch.softmax(gate_logits, dim=-1)
+            base = torch.einsum("bm,mbc->bc", gates, fused_inputs) * self.base_logit_scale
+            out = base + self.residual(head_input)
+        elif self.architecture == "calibrated_moe":
+            assert self.gate is not None and self.correction is not None
+            gate_logits = self.gate(head_input) / self.fusion_temperature  # (B, M)
+            if keep_mask is not None:
+                gate_logits = gate_logits.masked_fill(keep_mask.t() == 0, -1e9)
+            gates = torch.softmax(gate_logits, dim=-1)
+            base = torch.einsum("bm,mbc->bc", gates, fused_inputs) * self.base_logit_scale
+            out = base + self.correction(head_input)
+        else:
+            assert self.correction is not None
+            if keep_mask is not None:
+                w = keep_mask / keep_mask.sum(dim=0, keepdim=True).clamp_min(1e-8)
+                base = torch.einsum("mb,mbc->bc", w, fused_inputs) * self.base_logit_scale
+            else:
+                base = fused_inputs.mean(0) * self.base_logit_scale
+            out = base + self.correction(head_input)
 
-        assert self.correction is not None
-        return stacked_logits.mean(0) * self.base_logit_scale + self.correction(concat_features)
+        if self.output_log_temp is not None:
+            out = out / torch.exp(self.output_log_temp.clamp(-2.5, 2.5))
+        return out
+
+    def forward(self, sources):
+        features, stacked_logits = self.extract_backbone_outputs(sources)
+        return self.forward_from_extracted(features, stacked_logits)
 
 
 class EnsembleHeadModule(pl.LightningModule):
@@ -289,6 +491,9 @@ class EnsembleHeadModule(pl.LightningModule):
         self.learning_rate = float(self.params["learning_rate"])
         self.weight_decay = float(self.params["weight_decay"])
         self.backbone_lr_scale = float(self.params.get("backbone_lr_scale", 0.1))
+        self.soft_rank_weight = float(self.params.get("soft_rank_weight", 0.0))
+        self.soft_rank_temp = float(self.params.get("soft_rank_temp", 1.0))
+        self.mixup_alpha = float(self.params.get("mixup_alpha", 0.0))
         raw_unfreeze = self.params.get("unfreeze_epoch")
         self.unfreeze_epoch: int | None = (
             None if raw_unfreeze is None else int(raw_unfreeze)
@@ -335,11 +540,34 @@ class EnsembleHeadModule(pl.LightningModule):
         sources, _ = batch
         return self.head(sources)
 
-    def training_step(self, batch, batch_idx):
-        _, y = batch
-        y = y.view(-1)
-        logits = self(batch)
+    def _training_objective(self, logits: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         loss = self.loss_fn(logits, y)
+        if self.soft_rank_weight > 0.0:
+            loss = loss + self.soft_rank_weight * soft_rank_loss(
+                logits, y, temperature=self.soft_rank_temp
+            )
+        return loss
+
+    def training_step(self, batch, batch_idx):
+        sources, y = batch
+        y = y.view(-1)
+        if self.mixup_alpha > 0.0 and y.size(0) > 1:
+            # Deterministic Beta(alpha, alpha) draw on CPU via global PyTorch RNG.
+            lam = float(
+                torch.distributions.Beta(self.mixup_alpha, self.mixup_alpha).sample().item()
+            )
+            perm = torch.randperm(y.size(0), device="cpu").to(y.device)
+            features, stacked_logits = self.head.extract_backbone_outputs(sources)
+            logits = self.head.forward_from_extracted(
+                features, stacked_logits, mix_perm=perm, mix_lam=lam
+            )
+            loss = lam * self._training_objective(logits, y) + (
+                1.0 - lam
+            ) * self._training_objective(logits, y[perm])
+        else:
+            logits = self(batch)
+            loss = self._training_objective(logits, y)
+
         self.log("train_loss", loss, on_step=False, on_epoch=True, batch_size=y.size(0))
         self.log(
             "train_acc",
