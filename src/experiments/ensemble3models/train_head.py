@@ -22,17 +22,18 @@ from src.experiments.ensemble3models.head import (
     evaluate_zero_head_ensemble,
 )
 from src.experiments.ensemble3models.train_3_models import (
-    EXPERIMENT_ARGS,
     build_config,
     resolve_data_path,
     select_experiment,
 )
+from src.utils.experiment_cli import parse_experiment_args
 from src.models.e3nn.configurable_spectral import ConfigurableSpectralModel
 from src.models.e3nn.ensemble import best_ckpt, load_model
 from src.pipeline.data_loader import build_data, validate_data_dir
 
 
 ROOT = Path(__file__).resolve().parents[3]
+EXPERIMENT_ARGS = None
 
 
 class _BestEpochTracker(pl.Callback):
@@ -112,8 +113,9 @@ def _ensemble_params_from_cfg(ensemble_cfg: DictConfig) -> dict:
 
 def run_training(experiment_cfg: DictConfig):
     if "experiments" in experiment_cfg:
+        args = EXPERIMENT_ARGS or parse_experiment_args()
         experiment_cfg = select_experiment(
-            experiment_cfg, EXPERIMENT_ARGS.experiment_number, EXPERIMENT_ARGS.run_id
+            experiment_cfg, args.experiment_number, args.run_id
         )
     ensemble_cfg = experiment_cfg.ensemble
     run_id = str(experiment_cfg.run_id)
@@ -211,8 +213,16 @@ def run_training(experiment_cfg: DictConfig):
     checkpoint_dir = ROOT / data_cfgs[0].paths.model_checkpoint / run_id
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
+    head_wandb_project = str(
+        OmegaConf.select(
+            experiment_cfg,
+            "wandb.step1_head_project",
+            default=experiment_cfg.wandb.project,
+        )
+        or experiment_cfg.wandb.project
+    )
     logger = WandbLogger(
-        project=experiment_cfg.wandb.project,
+        project=head_wandb_project,
         name=f"{run_id}-{ensemble_cfg.name}",
         tags=tags,
         config=OmegaConf.to_container(experiment_cfg, resolve=True),
@@ -301,4 +311,5 @@ def main(experiment_cfg: DictConfig):
 
 
 if __name__ == "__main__":
+    EXPERIMENT_ARGS = parse_experiment_args()
     main()

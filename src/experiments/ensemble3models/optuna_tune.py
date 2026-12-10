@@ -130,7 +130,21 @@ def _arguments() -> argparse.Namespace:
         default="loss",
         help="minimize validation loss (default) or maximize validation accuracy",
     )
-    parser.add_argument("--wandb-project", default=None)
+    parser.add_argument(
+        "--wandb-project",
+        default=None,
+        help="Fallback W&B project if step-specific projects are not set.",
+    )
+    parser.add_argument(
+        "--wandb-hpo-project",
+        default=None,
+        help="W&B project for Step 3 Optuna trials (defaults to config wandb.step3_hpo_project).",
+    )
+    parser.add_argument(
+        "--wandb-final-project",
+        default=None,
+        help="W&B project for Step 4 final train+val retrains & test eval (defaults to config wandb.step4_final_project).",
+    )
     parser.add_argument(
         "--wandb-base-url",
         default=None,
@@ -208,6 +222,14 @@ def _load_experiment(args: argparse.Namespace) -> DictConfig:
     if args.wandb_project is None:
         args.wandb_project = str(
             experiment.get("wandb", {}).get("project", "ligand-identification-ensembles")
+        )
+    if args.wandb_hpo_project is None:
+        args.wandb_hpo_project = str(
+            experiment.get("wandb", {}).get("step3_hpo_project") or args.wandb_project
+        )
+    if args.wandb_final_project is None:
+        args.wandb_final_project = str(
+            experiment.get("wandb", {}).get("step4_final_project") or args.wandb_project
         )
     return experiment
 
@@ -347,6 +369,14 @@ def tune(experiment: DictConfig, args: argparse.Namespace) -> optuna.Study:
             f"use a different --study-name for the {args.objective} objective."
         )
 
+    enqueue_list = OmegaConf.to_container(
+        hpo_cfg.get("enqueue_trials", []), resolve=True
+    ) or []
+    if enqueue_list and len(study.trials) == 0:
+        for preset in enqueue_list:
+            if isinstance(preset, dict):
+                study.enqueue_trial(preset)
+
     def objective(trial: optuna.Trial) -> float:
         trial_seed = args.seed + trial.number
         set_seed(trial_seed)
@@ -354,7 +384,7 @@ def tune(experiment: DictConfig, args: argparse.Namespace) -> optuna.Study:
 
         params = _suggest_head(trial, args.epochs, hpo_cfg)
         logger = WandbLogger(
-            project=args.wandb_project,
+            project=args.wandb_hpo_project,
             name=f"{args.study_name}-trial-{trial.number:03d}",
             group=args.study_name,
             job_type="step3_head_hpo",
@@ -764,7 +794,7 @@ def retrain_bases(
             save_last=True,
         )
         logger = WandbLogger(
-            project=args.wandb_project,
+            project=args.wandb_final_project,
             name=f"{args.study_name}-final-base-{entry.name}",
             group=args.study_name,
             job_type="step4_base_retrain",
@@ -916,7 +946,7 @@ def retrain_head_and_test(
     checkpoint_dir = ROOT / "checkpoints" / f"{args.study_name}-final"
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     logger = WandbLogger(
-        project=args.wandb_project,
+        project=args.wandb_final_project,
         name=f"{args.study_name}-final-retrain",
         group=args.study_name,
         job_type="step4_final_test",

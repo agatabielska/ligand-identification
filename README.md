@@ -73,109 +73,114 @@ Check available configuration values:
 uv run -m src.scripts.train --help
 ```
 
-## Train the three-model ensemble
+## Train the three-model ensemble (4-step workflow)
 
-The ensemble experiment runner trains the three backbone models defined by an
-experiment entry. Check the `data_path` values in the YAML first and make sure
-all referenced datasets are prepared. The primary `config.yaml` defines
-`experiment1` through `experiment21`; `2nd_config.yaml` defines
-`experiment8` through `experiment16`.
+All ensemble experiments live in one unified config:
+`src/experiments/ensemble3models/config.yaml` (`experiment1`–`experiment28`,
+including disjoint `500 / 1000 / 1500 / 2000` point datasets). You can switch
+dataset families, seeds, loss settings, or Step 1 default head parameters directly
+in that YAML file or via Hydra CLI overrides.
 
-Rerun every experiment in the primary config with a distinct run ID:
+### Step 0: Prepare disjoint 500 / 1000 / 1500 / 2000pt datasets
+
+Copies any missing raw files from `/home/data/NoThresholdBlobs` into
+`data/NoThresholdBlobs` (copy only, never move), reproduces the exact 79-class
+`main`/`ajurga` split, samples strictly disjoint probabilistically-weighted
+point clouds per ligand across 500, 1000, 1500, and 2000 points (preserving
+smaller ligands with minimal-overlap fallback), and verifies 100% file/folder
+identity against `/home/ajurga/ligand-identification/data/unthresholded_transform_probabilistic_2000pts`:
 
 ```bash
-for n in $(seq 1 21); do
-  experiment="experiment${n}"
-  uv run python -m src.experiments.ensemble3models.train_3_models \
-    --experiment-number "$experiment" \
-    --run-id "${experiment}-redo-config"
-done
+uv run python -m src.scripts.preprocess_multires_disjoint --seed 42
 ```
 
-Run all experiments in the second config the same way, selecting it with
-Hydra's `--config-name` option:
+### One-command full pipeline (Steps 1 -> 2 -> 3 -> 4)
+
+Run the entire workflow—Step 1 architecture sweep (`train` -> `val`), Step 2
+automatic selection by `val_loss`, Step 3 Optuna head tuning (including
+`unfreeze_epoch`), and Step 4 exact-epoch `train+val` retrain + `test`
+evaluation—in **one command**, with each stage logged to its own W&B project
+(configured in `config.yaml` under `wandb:` or via CLI flags):
 
 ```bash
-for n in $(seq 8 16); do
-  experiment="experiment${n}"
-  uv run python -m src.experiments.ensemble3models.train_3_models \
-    --config-name=2nd_config \
-    --experiment-number "$experiment" \
-    --run-id "${experiment}-redo-2nd-config"
-done
-```
-
-Each iteration trains all three models. The run IDs keep the resulting W&B runs
-and checkpoints from the two configs separate; use a new suffix if you need to
-repeat these sweeps without reusing their output directories.
-
-The Optuna head tuner currently reads `config.yaml` and defaults to
-`experiment8`. Before starting, make sure its three backbone checkpoints are
-available under `checkpoints/<run-id>-model1`, `model2`, and `model3`; the
-default run ID is `experiment8-optimized-7`. To start a new 50-trial head
-search for that ensemble:
-
-```bash
-uv run python -m src.experiments.ensemble3models.optuna_tune \
+uv run python -m src.experiments.ensemble3models.run_pipeline \
+  --experiments all \
+  --run-tag v1 \
+  --dataset-family unthresholded_transform_probabilistic \
   --n-trials 50 \
-  --study-name optimize_head_ensemble \
-  --objective accuracy \
-  --experiment-number experiment8 \
-  --run-id experiment8-optimized-7 \
-  --wandb-project head-optim
+  --seed 42 \
+  --wandb-step1-backbones-project ensemble-step1-backbones \
+  --wandb-step1-head-project ensemble-step1-head \
+  --wandb-step3-project ensemble-step3-head-hpo \
+  --wandb-step4-project ensemble-step4-final
 ```
 
-Choose `--objective accuracy` to maximize validation accuracy (the default), or
-`--objective loss` to minimize validation loss. The choice controls Optuna's
-study direction, pruning, early stopping, and best-trial selection. A study
-database keeps its original direction, so use a different `--study-name` when
-switching objectives.
+You can also run a subset (`--experiments experiment1 experiment25 experiment26`
+or `--first 17 --last 28`), preview commands with `--dry-run`, or resume
+automatically (already-finished Step 1 runs are skipped).
 
-This command saves/continues the Optuna study in
-`optimize_head_ensemble.db`, then retrains the base models and final head.
-It requires W&B access (`WANDB_API_KEY`) for head and base-model runs. Use a
-new study name for a fresh search; Optuna resumes an existing study with the
-same name.
+### Step 1: Compare architectures (`train` -> `val` only, no `test` leakage)
 
-Optuna trial, base retrain, and final retrain W&B runs are tagged with
-`hpo-trial-<number>`, `objective-accuracy` or `objective-loss`, and
-`study-<study-name>`. Each HPO trial run gets its own trial-number tag; the
-base-model and final retrain runs use the selected best trial's number, so they
-can be filtered together.
+Train the three backbones and default ensemble head for each candidate
+architecture (`train.evaluate_test=false` keeps `test` strictly untouched and
+logs all epoch-level validation metrics—`val_loss`, `val_acc`, `val_mean_rank`,
+`val_micro_precision`, `val_macro_precision`, `val_macro_recall`,
+`val_brier_score`, `val_top10_acc`, plus zero-head ensemble baseline—to W&B):
 
-## Final ensemble retraining
+```bash
+for n in $(seq 1 28); do
+  experiment="experiment${n}"
+  run_id="${experiment}-v1"
+  uv run python -m src.experiments.ensemble3models.train_3_models \
+    --experiment-number "$experiment" \
+    --run-id "$run_id" \
+    dataset_family=unthresholded_transform_probabilistic \
+    seed=42
+  uv run python -m src.experiments.ensemble3models.train_head \
+    --experiment-number "$experiment" \
+    --run-id "$run_id" \
+    dataset_family=unthresholded_transform_probabilistic \
+    seed=42
+done
+```
 
-To finalize trial 79 from `optimize_head_ensemble_trial_01.db`, keep
-`--skip-hpo` so the tuned head parameters are loaded, but do not skip base
-retraining. Put the database file in the repository root (database files are
-Git-ignored):
+### Step 2: Select the best architecture by `val_loss`
+
+```bash
+uv run python -m src.experiments.ensemble3models.select_best
+```
+
+This ranks all completed Step 1 runs by unweighted `val_loss` and prints the
+ready-to-run Step 3 command for the winning experiment.
+
+### Step 3 & Step 4: Optimize the head (with `unfreeze_epoch`) and run final `train+val` -> `test`
+
+Step 3 runs Optuna on `train` -> `val` minimizing unweighted `val_loss`
+(tuning head architecture, `unfreeze_epoch`, `backbone_lr_scale`, CE
+`label_smoothing` in `[0.0, 0.15]`, regularization, and scheduler), logging
+every epoch and all metrics to W&B and recording each trial's exact best epoch
+and LR trace.
+
+Step 4 automatically retrains all three base models from scratch on `train+val`
+for their exact best `val_loss` epochs (read from Step 1's `train_summary.json`),
+then retrains the winning head (with best parameters including `unfreeze_epoch`
+and replayed LR schedule) on `train+val` for **exactly** the best epoch found
+in Step 3, and evaluates **once** on `test`:
 
 ```bash
 uv run python -m src.experiments.ensemble3models.optuna_tune \
-  --skip-hpo \
-  --study-name optimize_head_ensemble_trial_01 \
-  --objective accuracy \
-  --base-checkpoint-prefix optimize_head_ensemble_trial_01-final-bases \
+  --experiment-number experiment26 \
+  --run-id experiment26-v1 \
+  --study-name optimize_head_experiment26_v1 \
+  --objective loss \
+  --n-trials 50 \
+  --seed 42 \
   --wandb-project head-optim
 ```
 
-Match `--objective` to the direction used to create the study database.
-
-Without `--skip-base-retrain`, all three base models are initialized from
-scratch and trained on combined train+validation data. Their epoch counts are
-selected from the epoch with the highest `val_acc` in each original base
-model's W&B history; the corresponding learning-rate schedule is replayed up to
-that epoch. The final head also trains on combined train+validation data
-without a validation loader. Its epoch count comes from the best epoch recorded
-in the selected Optuna trial's per-epoch validation values. Both training
-stages then evaluate the test set without using it for model selection.
-
-The base retrain requires W&B access to the original runs and their validation
-histories. The head study must contain per-epoch intermediate values (as the
-trial 79 study does); otherwise the command reports that head tuning must be
-rerun to record the best epoch. The final W&B run logs `test_acc`,
-`test_brier_score`, `test_loss`, `test_macro_recall`, `test_mean_rank`, and
-`top10_acc`. Ensure `WANDB_API_KEY` is set before running.
+Pass `--tune-only` to run only Step 3, or `--skip-hpo` to re-run only Step 4
+from an existing study database. All stages use `deterministic=True` and seeded
+generators so repeated runs with the same `--seed` produce identical results.
 
 ## Point-count experiment
 

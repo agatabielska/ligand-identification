@@ -20,7 +20,7 @@ DEFAULT_CONFIG = ROOT / "configs" / "config.yaml"
 MODEL_CONFIG = ROOT / "configs" / "model" / "spectral_best.yaml"
 MACHINE_CONFIG = ROOT / "configs" / "machine" / "hpc.yaml"
 EXPERIMENT_CONFIG = Path(__file__).with_name("config.yaml")
-EXPERIMENT_ARGS = parse_experiment_args()
+EXPERIMENT_ARGS = None
 
 _PTS_SUFFIX_RE = re.compile(r"_(\d+)pts$")
 
@@ -113,8 +113,9 @@ def build_config(model_override: DictConfig) -> DictConfig:
 
 @hydra.main(config_path=".", config_name="config", version_base=None)
 def main(experiment_cfg: DictConfig) -> None:
+    args = EXPERIMENT_ARGS or parse_experiment_args()
     experiment_cfg = select_experiment(
-        experiment_cfg, EXPERIMENT_ARGS.experiment_number, EXPERIMENT_ARGS.run_id
+        experiment_cfg, args.experiment_number, args.run_id
     )
     run_id = experiment_cfg.run_id
     print(f"Training ensemble backbones for run: {run_id}")
@@ -135,7 +136,14 @@ def main(experiment_cfg: DictConfig) -> None:
         set_seed(model_seed)
         pl.seed_everything(model_seed, workers=True)
 
-        cfg.wandb.project = experiment_cfg.wandb.project
+        cfg.wandb.project = str(
+            OmegaConf.select(
+                experiment_cfg,
+                "wandb.step1_backbones_project",
+                default=experiment_cfg.wandb.project,
+            )
+            or experiment_cfg.wandb.project
+        )
         cfg.wandb.experiment = experiment_cfg.wandb.experiment
 
         loss_cfg = OmegaConf.to_container(experiment_cfg.loss, resolve=True)
@@ -158,4 +166,5 @@ def main(experiment_cfg: DictConfig) -> None:
 
 
 if __name__ == "__main__":
+    EXPERIMENT_ARGS = parse_experiment_args()
     main()

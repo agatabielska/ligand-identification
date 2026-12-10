@@ -4,48 +4,35 @@
 #SBATCH -n1
 #SBATCH -A inz_cryoem
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task 64
-#SBATCH --mem=64G
-#SBATCH --time=16:00:00
-#SBATCH --output=slurm/slurm-%j.out
-##SBATCH --exclusive
 #SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --time=24:00:00
+#SBATCH --output=slurm/slurm-%j.out
 
-# uv run -m src.scripts.train paths.data_dir=data/processed/cryoem_prob model=e3nn
-# uv run -m src.scripts.train paths.data_dir=data/processed/cryoem_unif model=e3nn
+set -euo pipefail
 
-# uv run -m src.scripts.train paths.data_dir=data/processed/cryoem_prob model=clifford
-# uv run -m src.scripts.train paths.data_dir=data/processed/cryoem_unif model=clifford
-
-
-# uv run -m src.scripts.train paths.data_dir=data/thresholded_transform_probabilistic model=clifford wandb.run_name=test
-# uv run -m src.scripts.train paths.data_dir=data/thresholded_transform_probabilistic model=clifford wandb.run_name=thresholded_probabilistic_clifford_flat_input_scalarshell_fixed
-# uv run -m src.scripts.train paths.data_dir=data/thresholded_transform_uniform model=clifford wandb.run_name=thresholded_uniform_clifford_flat_input_scalarshell_fixed
-# uv run -m src.scripts.train paths.data_dir=data/unthresholded_transform_probabilistic model=clifford wandb.run_name=unthresholded_probabilistic_clifford_flat_input_scalarshell_fixed
-
-
-# uv run -m src.scripts.train paths.data_dir=data/unthresholded_transform_probabilistic model=spectral wandb.run_name=UP_SOTA-test2
-
-# loss experiments
-# uv run -m src.experiments.loss_experiments.e3nn_loss_experiments
-export RUN_NUM="${RUN_NUM:-7}"
-export RUN_TAG="${RUN_TAG:-optimized}"
-export CONFIG_NAME="${CONFIG_NAME:-config}"
+export RUN_TAG="${RUN_TAG:-v1}"
+export DATASET_FAMILY="${DATASET_FAMILY:-unthresholded_transform_probabilistic}"
+export SEED="${SEED:-42}"
 export FIRST_EXPERIMENT="${FIRST_EXPERIMENT:-1}"
-export N="${N:-21}"
+export LAST_EXPERIMENT="${LAST_EXPERIMENT:-28}"
+export N_TRIALS="${N_TRIALS:-50}"
 
-# Build the e3nn ensemble and its head for the selected config and experiment range.
-for ((i = FIRST_EXPERIMENT; i <= N; i++)); do
-  experiment="experiment${i}"
-  run_id="${experiment}-${RUN_TAG}-${RUN_NUM}"
-  uv run -m src.experiments.ensemble3models.train_3_models \
-    --config-name "${CONFIG_NAME}" \
-    --experiment-number "${experiment}" \
-    --run-id "${run_id}"
-  uv run -m src.experiments.ensemble3models.train_head \
-    --config-name "${CONFIG_NAME}" \
-    --experiment-number "${experiment}" \
-    --run-id "${run_id}"
-done
+export WANDB_STEP1_BASE="${WANDB_STEP1_BASE:-ensemble-step1-backbones}"
+export WANDB_STEP1_HEAD="${WANDB_STEP1_HEAD:-ensemble-step1-head}"
+export WANDB_STEP3_HPO="${WANDB_STEP3_HPO:-ensemble-step3-head-hpo}"
+export WANDB_STEP4_FINAL="${WANDB_STEP4_FINAL:-ensemble-step4-final}"
 
-# uv run -m src.scripts.train paths.data_dir=data/thresholded_transform_probabilistic model=clifford wandb.run_name=UPC_SOTA
+# Run all 4 steps (Step 1 sweep -> Step 2 best selection -> Step 3 Optuna HPO -> Step 4 final train+val -> test).
+uv run python -m src.experiments.ensemble3models.run_pipeline \
+  --first "${FIRST_EXPERIMENT}" \
+  --last "${LAST_EXPERIMENT}" \
+  --run-tag "${RUN_TAG}" \
+  --dataset-family "${DATASET_FAMILY}" \
+  --seed "${SEED}" \
+  --n-trials "${N_TRIALS}" \
+  --objective loss \
+  --wandb-step1-backbones-project "${WANDB_STEP1_BASE}" \
+  --wandb-step1-head-project "${WANDB_STEP1_HEAD}" \
+  --wandb-step3-project "${WANDB_STEP3_HPO}" \
+  --wandb-step4-project "${WANDB_STEP4_FINAL}"

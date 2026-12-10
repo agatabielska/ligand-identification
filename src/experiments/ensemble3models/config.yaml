@@ -13,6 +13,10 @@ hydra:
 
 wandb:
   project: ligand-identification-ensembles
+  step1_backbones_project: ensemble-step1-backbones
+  step1_head_project: ensemble-step1-head
+  step3_hpo_project: ensemble-step3-head-hpo
+  step4_final_project: ensemble-step4-final
 
 seed: 42
 
@@ -71,6 +75,8 @@ hpo:
   unfreeze_epoch_max: 25
   backbone_lr_scale_min: 0.001
   backbone_lr_scale_max: 0.3
+  # Optional list of initial Optuna trial param dicts to evaluate first (Trial 0..k).
+  enqueue_trials: []
 
 # =============================================================================
 # Reusable spectral backbone presets (YAML anchors)
