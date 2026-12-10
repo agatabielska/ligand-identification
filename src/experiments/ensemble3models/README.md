@@ -16,37 +16,18 @@ tmux new -s ensemble
 
 ### 2. Wait for the GPU to become free, then launch all 4 steps
 
-Replace `WAIT_PID` with the PID you want to wait on (or leave it empty `WAIT_PID=""`
-to wait only on GPU idle):
+Run the helper script (pass a PID to wait on, or omit it to wait only on `nvidia-smi`):
 
 ```bash
 cd /home/abielska/ligand-identification
-mkdir -p logs
+./src/experiments/ensemble3models/run_when_gpu_free.sh 190290
+```
 
-WAIT_PID=190290   # set to "" if you only want to wait on nvidia-smi
+You can override defaults with env vars if needed, e.g.:
 
-while { [ -n "$WAIT_PID" ] && kill -0 "$WAIT_PID" 2>/dev/null; } || [ -n "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)" ]; do
-  echo "[$(date)] Waiting for GPU to become free..."
-  sleep 30
-done
-sleep 60
-while [ -n "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)" ]; do
-  echo "[$(date)] Another GPU job started; continuing to wait..."
-  sleep 30
-done
-
-echo "[$(date)] GPU is free — starting ensemble pipeline!"
-uv run python -m src.experiments.ensemble3models.run_pipeline \
-  --experiments all \
-  --run-tag v1 \
-  --dataset-family unthresholded_transform_probabilistic \
-  --n-trials 100 \
-  --seed 42 \
-  --wandb-step1-backbones-project ensemble-step1-backbones \
-  --wandb-step1-head-project ensemble-step1-head \
-  --wandb-step3-project ensemble-step3-head-hpo \
-  --wandb-step4-project ensemble-step4-final \
-  2>&1 | tee -a logs/ensemble_v1.log
+```bash
+RUN_TAG=v1 N_TRIALS=100 EXPERIMENTS="all" \
+  ./src/experiments/ensemble3models/run_when_gpu_free.sh 190290
 ```
 
 ### 3. Detach and monitor
