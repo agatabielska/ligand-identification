@@ -328,8 +328,6 @@ class EnsembleHeadModule(pl.LightningModule):
 
     def on_train_epoch_start(self) -> None:
         self.head.set_backbones_trainable(self._should_unfreeze())
-
-    def on_train_epoch_end(self) -> None:
         if self.trainer and self.trainer.optimizers and not self.trainer.sanity_checking:
             self.epoch_lrs.append(float(self.trainer.optimizers[0].param_groups[0]["lr"]))
 
