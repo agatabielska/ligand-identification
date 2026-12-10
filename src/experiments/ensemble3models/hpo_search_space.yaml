@@ -1,0 +1,322 @@
+# =============================================================================
+# Optuna Search Space for Step 3 Ensemble Head Optimization
+# =============================================================================
+# Every parameter can be turned ON/OFF independently:
+#   enabled: true   -> tuned by Optuna (if its `when:` condition is satisfied)
+#   enabled: false  -> frozen at `default` (not searched)
+#
+# Supported entry fields:
+#   type: float | int | categorical
+#   low / high / [log: true] / [step]   (for float / int)
+#   values: [...]                       (for categorical)
+#   default: <value>                    (used when disabled or `when:` is false)
+#   when: { param: value_or_list }      (conditional activation)
+#   cap_by_epochs_minus_1: true         (caps upper bound at epochs - 1)
+#
+# Ablation design:
+#   Every novel structural/architectural/loss feature has a boolean switch
+#   (`use_*` / `calibrate_backbones`). Underperforming choices are pruned early
+#   by Optuna's MedianPruner and down-weighted by TPESampler, and Step 3 prints
+#   an automatic ON-vs-OFF ablation report (`ablation_report.json`).
+# =============================================================================
+
+# ---- 1. Backbone Fine-Tuning / Unfreezing ----------------------------------
+unfreeze_backbones:
+  enabled: true
+  type: categorical
+  values: [false, true]
+  default: false
+
+unfreeze_epoch:
+  enabled: true
+  type: int
+  low: 0
+  high: 25
+  cap_by_epochs_minus_1: true
+  when:
+    unfreeze_backbones: true
+  default: null
+
+backbone_lr_scale:
+  enabled: true
+  type: float
+  low: 1.0e-3
+  high: 0.3
+  log: true
+  when:
+    unfreeze_backbones: true
+  default: 0.0
+
+# ---- 2. Head Architecture & SOTA Residual / Gated Blocks -------------------
+architecture:
+  enabled: true
+  type: categorical
+  values: [stacked_residual, mlp, weighted_fusion, gated_attention, calibrated_moe]
+  default: mlp
+
+head_block_type:
+  enabled: true
+  type: categorical
+  values: [linear, res_mlp, swiglu]   # plain MLP vs Pre-Norm ResMLP vs SwiGLU residual
+  when:
+    architecture: [stacked_residual, mlp, calibrated_moe]
+  default: linear
+
+n_hidden_layers:
+  enabled: true
+  type: int
+  low: 1
+  high: 3
+  when:
+    architecture: [stacked_residual, mlp, calibrated_moe]
+  default: 1
+
+hidden_width_0:
+  enabled: true
+  type: int
+  low: 64
+  high: 512
+  log: true
+  when:
+    architecture: [stacked_residual, mlp, calibrated_moe]
+    n_hidden_layers: [1, 2, 3]
+  default: 128
+
+hidden_width_1:
+  enabled: true
+  type: int
+  low: 64
+  high: 512
+  log: true
+  when:
+    architecture: [stacked_residual, mlp, calibrated_moe]
+    n_hidden_layers: [2, 3]
+  default: 128
+
+hidden_width_2:
+  enabled: true
+  type: int
+  low: 64
+  high: 512
+  log: true
+  when:
+    architecture: [stacked_residual, mlp, calibrated_moe]
+    n_hidden_layers: [3]
+  default: 128
+
+gate_hidden:
+  enabled: true
+  type: int
+  low: 32
+  high: 128
+  log: true
+  when:
+    architecture: calibrated_moe
+  default: 64
+
+normalization:
+  enabled: true
+  type: categorical
+  values: [LayerNorm, BatchNorm1d, None]
+  default: LayerNorm
+
+activation:
+  enabled: true
+  type: categorical
+  values: [ReLU, GELU, SiLU]
+  default: GELU
+
+head_dropout:
+  enabled: true
+  type: float
+  low: 0.1
+  high: 0.6
+  default: 0.3
+
+# ---- 3. Cross-Expert Self-Attention (Ablation) -----------------------------
+use_cross_expert_attn:
+  enabled: true
+  type: categorical
+  values: [false, true]
+  default: false
+
+attn_dim:
+  enabled: true
+  type: categorical
+  values: [64, 128, 256]
+  when:
+    use_cross_expert_attn: true
+  default: 128
+
+attn_heads:
+  enabled: true
+  type: categorical
+  values: [2, 4]
+  when:
+    use_cross_expert_attn: true
+  default: 4
+
+# ---- 4. 3D Ligand Structural Descriptors (SO(3)-Invariant Ablations) -------
+# 3D Zernike moment norms F_{nl} (orthogonal polynomials on the unit ball)
+use_zernike_moments:
+  enabled: true
+  type: categorical
+  values: [false, true]
+  default: false
+
+zernike_max_order:
+  enabled: true
+  type: categorical
+  values: [4, 6, 8]
+  when:
+    use_zernike_moments: true
+  default: 6
+
+zernike_embed_dim:
+  enabled: true
+  type: categorical
+  values: [32, 64, 128]
+  when:
+    use_zernike_moments: true
+  default: 64
+
+# Molecular gyration invariants (asphericity, acylindricity, kappa^2),
+# radial/density moments, and 16-bin weighted pairwise RDF (D2 signature).
+use_shape_descriptors:
+  enabled: true
+  type: categorical
+  values: [false, true]
+  default: false
+
+shape_embed_dim:
+  enabled: true
+  type: categorical
+  values: [32, 64, 128]
+  when:
+    use_shape_descriptors: true
+  default: 64
+
+# ---- 5. Ensemble Calibration & Fusion Space (Ablations) --------------------
+calibrate_backbones:
+  enabled: true
+  type: categorical
+  values: [false, true]               # learnable per-backbone tau_m + output T_out
+  default: false
+
+fusion_space:
+  enabled: true
+  type: categorical
+  values: [logits, log_probs]         # raw logits vs Product-of-Experts log_softmax
+  default: logits
+
+use_uncertainty_features:
+  enabled: true
+  type: categorical
+  values: [false, true]               # per-backbone entropy, top1 prob, top1-top2 margin
+  default: false
+
+fusion_temperature:
+  enabled: true
+  type: float
+  low: 0.1
+  high: 3.0
+  log: true
+  default: 1.0
+
+base_logit_scale:
+  enabled: true
+  type: float
+  low: 0.5
+  high: 2.0
+  default: 1.0
+
+# ---- 6. Loss, Calibration & Multi-Resolution Regularization ----------------
+label_smoothing:
+  enabled: true
+  type: float
+  low: 0.0
+  high: 0.15                          # CE with label smoothing 0..0.15 (val_loss stays unweighted CE)
+  default: 0.05
+
+class_weighting:
+  enabled: true
+  type: categorical
+  values: [none, inverse_sqrt, inverse]
+  default: none
+
+backbone_dropout:
+  enabled: true
+  type: float
+  low: 0.0
+  high: 0.25                          # modality dropout across the 3 backbones
+  default: 0.0
+
+feature_noise:
+  enabled: true
+  type: float
+  low: 0.0
+  high: 0.3
+  default: 0.15
+
+use_soft_rank:
+  enabled: true
+  type: categorical
+  values: [false, true]               # differentiable pairwise sigmoid rank loss (targets mean_rank)
+  default: false
+
+soft_rank_weight:
+  enabled: true
+  type: float
+  low: 0.02
+  high: 0.4
+  log: true
+  when:
+    use_soft_rank: true
+  default: 0.0
+
+soft_rank_temp:
+  enabled: true
+  type: float
+  low: 0.5
+  high: 2.0
+  when:
+    use_soft_rank: true
+  default: 1.0
+
+use_mixup:
+  enabled: true
+  type: categorical
+  values: [false, true]               # manifold/feature mixup for NLL, Brier & rank calibration
+  default: false
+
+mixup_alpha:
+  enabled: true
+  type: float
+  low: 0.1
+  high: 0.4
+  when:
+    use_mixup: true
+  default: 0.0
+
+# ---- 7. Optimizer & LR Schedule --------------------------------------------
+learning_rate:
+  enabled: true
+  type: float
+  low: 1.0e-4
+  high: 1.0e-2
+  log: true
+  default: 1.0e-3
+
+weight_decay:
+  enabled: true
+  type: float
+  low: 1.0e-5
+  high: 1.0e-1
+  log: true
+  default: 5.0e-4
+
+scheduler:
+  enabled: true
+  type: categorical
+  values: [CosineAnnealingLR, ReduceLROnPlateau]
+  default: CosineAnnealingLR

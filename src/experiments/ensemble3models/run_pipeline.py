@@ -139,6 +139,12 @@ def main() -> None:
         help="Directory for Optuna SQLite DB.",
     )
     parser.add_argument(
+        "--search-space",
+        type=Path,
+        default=None,
+        help="Optional custom Optuna search-space YAML (defaults to hpo_search_space.yaml).",
+    )
+    parser.add_argument(
         "--use-zero-head",
         action="store_true",
         help="Select Step 2 winner using zero-head val_loss instead of default-head val_loss.",
@@ -295,6 +301,8 @@ def main() -> None:
         "--wandb-final-project",
         args.wandb_step4_project,
     ]
+    if args.search_space is not None:
+        optuna_common.extend(["--search-space", str(args.search_space)])
 
     # ------------------------------------------------------------------ #
     # Step 3: Optuna head optimization on train -> val

@@ -94,7 +94,9 @@ def _ensemble_params_from_cfg(ensemble_cfg: DictConfig) -> dict:
     raw_unfreeze = ensemble_cfg.get("unfreeze_epoch", 10)
     return {
         "architecture": str(ensemble_cfg.get("architecture", "stacked_residual")),
+        "head_block_type": str(ensemble_cfg.get("head_block_type", "linear")),
         "hidden_widths": tuple(ensemble_cfg.get("head_widths", ())),
+        "gate_hidden": int(ensemble_cfg.get("gate_hidden", 64)),
         "head_dropout": float(ensemble_cfg.get("head_dropout", 0.2)),
         "normalization": str(ensemble_cfg.get("normalization", "LayerNorm")),
         "activation": str(ensemble_cfg.get("activation", "GELU")),
@@ -112,6 +114,14 @@ def _ensemble_params_from_cfg(ensemble_cfg: DictConfig) -> dict:
         "use_uncertainty_features": bool(
             ensemble_cfg.get("use_uncertainty_features", False)
         ),
+        "use_cross_expert_attn": bool(ensemble_cfg.get("use_cross_expert_attn", False)),
+        "attn_dim": int(ensemble_cfg.get("attn_dim", 128)),
+        "attn_heads": int(ensemble_cfg.get("attn_heads", 4)),
+        "use_zernike_moments": bool(ensemble_cfg.get("use_zernike_moments", False)),
+        "zernike_max_order": int(ensemble_cfg.get("zernike_max_order", 6)),
+        "zernike_embed_dim": int(ensemble_cfg.get("zernike_embed_dim", 64)),
+        "use_shape_descriptors": bool(ensemble_cfg.get("use_shape_descriptors", False)),
+        "shape_embed_dim": int(ensemble_cfg.get("shape_embed_dim", 64)),
         "backbone_dropout": float(ensemble_cfg.get("backbone_dropout", 0.0)),
         "soft_rank_weight": float(ensemble_cfg.get("soft_rank_weight", 0.0)),
         "soft_rank_temp": float(ensemble_cfg.get("soft_rank_temp", 1.0)),

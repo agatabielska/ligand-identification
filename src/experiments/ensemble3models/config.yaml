@@ -66,22 +66,20 @@ ensemble:
     label_smoothing: 0.0022005254858664227
 
 # Step 3 Optuna head optimization settings (minimizes unweighted val_loss).
+# All tunable parameters, on/off toggles, and ranges live in `hpo_search_space.yaml`.
 hpo:
+  search_space: hpo_search_space.yaml
   objective: loss
   n_trials: 50
   epochs: 50
   patience: 5
-  label_smoothing_min: 0.0
-  label_smoothing_max: 0.15
-  unfreeze_epoch_min: 0
-  unfreeze_epoch_max: 25
-  backbone_lr_scale_min: 0.001
-  backbone_lr_scale_max: 0.3
-  # Warm-start Optuna with prior best loss-optimized head (Trial 24) + calibrated MoE:
-  # Trial 0 = exact Trial 24 frozen, Trial 1 = Trial 24 with unfreeze_epoch=10,
-  # Trial 2 = calibrated PoE MoE + uncertainty gating + soft-rank auxiliary loss.
+  # Warm-start Optuna:
+  #   Trial 0 = prior best loss-optimized head (Trial 24, frozen)
+  #   Trial 1 = Trial 24 with unfreeze_epoch=10
+  #   Trial 2 = calibrated PoE MoE + SwiGLU + Cross-Expert Attn + 3D Zernike + Shape/RDF + Soft-Rank
   enqueue_trials:
     - architecture: mlp
+      head_block_type: linear
       n_hidden_layers: 1
       hidden_width_0: 82
       head_dropout: 0.34295926878290917
@@ -96,6 +94,9 @@ hpo:
       class_weighting: none
       label_smoothing: 0.0022005254858664227
       unfreeze_backbones: false
+      use_cross_expert_attn: false
+      use_zernike_moments: false
+      use_shape_descriptors: false
       calibrate_backbones: false
       fusion_space: logits
       use_uncertainty_features: false
@@ -103,6 +104,7 @@ hpo:
       use_soft_rank: false
       use_mixup: false
     - architecture: mlp
+      head_block_type: linear
       n_hidden_layers: 1
       hidden_width_0: 82
       head_dropout: 0.34295926878290917
@@ -119,6 +121,9 @@ hpo:
       unfreeze_backbones: true
       unfreeze_epoch: 10
       backbone_lr_scale: 0.1
+      use_cross_expert_attn: false
+      use_zernike_moments: false
+      use_shape_descriptors: false
       calibrate_backbones: false
       fusion_space: logits
       use_uncertainty_features: false
@@ -126,6 +131,7 @@ hpo:
       use_soft_rank: false
       use_mixup: false
     - architecture: calibrated_moe
+      head_block_type: swiglu
       n_hidden_layers: 1
       hidden_width_0: 128
       gate_hidden: 64
@@ -143,8 +149,17 @@ hpo:
       unfreeze_backbones: true
       unfreeze_epoch: 8
       backbone_lr_scale: 0.05
+      use_cross_expert_attn: true
+      attn_dim: 128
+      attn_heads: 4
+      use_zernike_moments: true
+      zernike_max_order: 6
+      zernike_embed_dim: 64
+      use_shape_descriptors: true
+      shape_embed_dim: 64
       calibrate_backbones: true
       fusion_space: log_probs
+      use_uncertainty_features: true
       backbone_dropout: 0.1
       use_soft_rank: true
       soft_rank_weight: 0.08

@@ -13,6 +13,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from pytorch_lightning.callbacks import EarlyStopping
 
+from src.experiments.ensemble3models.structural_descriptors import (
+    SHAPE_DESCRIPTOR_DIM,
+    compute_shape_descriptors,
+    compute_zernike_descriptors,
+    zernike_descriptor_dim,
+)
 from src.models.e3nn.configurable_spectral import ConfigurableSpectralModel
 from src.utils.losses import build_loss
 from src.utils.metrics import compute_epoch_metrics
@@ -130,18 +136,13 @@ def soft_rank_loss(
     targets: torch.Tensor,
     temperature: float = 1.0,
 ) -> torch.Tensor:
-    """Smooth pairwise sigmoid surrogate of true-class rank.
-
-    Penalizes every competing class c != y that scores close to or above the true
-    class logit, directly targeting lower mean rank alongside Cross-Entropy.
-    """
+    """Smooth pairwise sigmoid surrogate of true-class rank."""
     num_classes = logits.size(1)
     if num_classes <= 1:
         return logits.new_tensor(0.0)
     targets = targets.view(-1)
-    true_logits = logits.gather(1, targets.unsqueeze(1))  # (B, 1)
+    true_logits = logits.gather(1, targets.unsqueeze(1))
     diffs = (logits - true_logits) / max(float(temperature), 1e-4)
-    # Exclude the diagonal (c == y where sigmoid(0) = 0.5).
     mask = torch.ones_like(diffs, dtype=torch.bool)
     mask.scatter_(1, targets.unsqueeze(1), False)
     pairwise = torch.sigmoid(diffs) * mask.to(diffs.dtype)
@@ -149,27 +150,161 @@ def soft_rank_loss(
 
 
 def _uncertainty_descriptors(calibrated_logits: torch.Tensor) -> torch.Tensor:
-    """Compute per-backbone uncertainty descriptors from calibrated logits (M, B, C).
-
-    Returns shape ``(B, 3 * M)`` containing for each backbone:
-      - normalized Shannon entropy ``H(p) / log(C)``
-      - top-1 confidence ``max(p)``
-      - top-1 minus top-2 probability margin
-    """
+    """Per-backbone entropy, top-1 confidence, and top1-top2 margin: shape (B, 3*M)."""
     num_classes = calibrated_logits.size(-1)
     probs = F.softmax(calibrated_logits, dim=-1)
     log_probs = F.log_softmax(calibrated_logits, dim=-1)
-    entropy = -(probs * log_probs).sum(dim=-1) / math.log(max(num_classes, 2))  # (M, B)
+    entropy = -(probs * log_probs).sum(dim=-1) / math.log(max(num_classes, 2))
     top2 = probs.topk(min(2, num_classes), dim=-1).values
     top1 = top2[..., 0]
     margin = top2[..., 0] - top2[..., 1] if top2.size(-1) > 1 else top1
-    stats = torch.stack([entropy, top1, margin], dim=-1)  # (M, B, 3)
-    return stats.permute(1, 0, 2).reshape(calibrated_logits.size(1), -1)  # (B, 3*M)
+    stats = torch.stack([entropy, top1, margin], dim=-1)
+    return stats.permute(1, 0, 2).reshape(calibrated_logits.size(1), -1)
+
+
+def _make_norm(norm_name: str, dim: int) -> nn.Module:
+    if norm_name == "LayerNorm":
+        return nn.LayerNorm(dim)
+    if norm_name == "BatchNorm1d":
+        return nn.BatchNorm1d(dim)
+    return nn.Identity()
+
+
+class ResMLPBlock(nn.Module):
+    """Pre-Norm Residual MLP block with optional linear skip projection."""
+
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        norm_name: str,
+        activation_cls: type[nn.Module],
+        dropout: float,
+    ) -> None:
+        super().__init__()
+        self.skip = nn.Identity() if in_dim == out_dim else nn.Linear(in_dim, out_dim, bias=False)
+        self.branch = nn.Sequential(
+            _make_norm(norm_name, in_dim),
+            nn.Linear(in_dim, out_dim),
+            activation_cls(),
+            nn.Dropout(dropout),
+            nn.Linear(out_dim, out_dim),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.skip(x) + self.branch(x)
+
+
+class SwiGLUBlock(nn.Module):
+    """Pre-Norm SwiGLU Gated Residual block with optional linear skip projection."""
+
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        norm_name: str,
+        dropout: float,
+    ) -> None:
+        super().__init__()
+        self.skip = nn.Identity() if in_dim == out_dim else nn.Linear(in_dim, out_dim, bias=False)
+        self.norm = _make_norm(norm_name, in_dim)
+        self.w_gate_up = nn.Linear(in_dim, 2 * out_dim)
+        self.drop1 = nn.Dropout(dropout)
+        self.w_down = nn.Linear(out_dim, out_dim)
+        self.drop2 = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm(x)
+        gate, up = self.w_gate_up(h).chunk(2, dim=-1)
+        h = self.drop1(F.silu(gate) * up)
+        h = self.drop2(self.w_down(h))
+        return self.skip(x) + h
+
+
+class CrossExpertAttention(nn.Module):
+    """Pre-Norm Multi-Head Self-Attention across expert embeddings (and optional structure token)."""
+
+    def __init__(
+        self,
+        token_dims: list[int],
+        attn_dim: int = 128,
+        num_heads: int = 4,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.attn_dim = int(attn_dim)
+        self.num_tokens = len(token_dims)
+        self.projections = nn.ModuleList(
+            [
+                nn.Sequential(nn.LayerNorm(d), nn.Linear(d, self.attn_dim))
+                for d in token_dims
+            ]
+        )
+        self.norm1 = nn.LayerNorm(self.attn_dim)
+        self.attn = nn.MultiheadAttention(
+            embed_dim=self.attn_dim,
+            num_heads=int(num_heads),
+            dropout=float(dropout),
+            batch_first=True,
+        )
+        self.norm2 = nn.LayerNorm(self.attn_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(self.attn_dim, self.attn_dim * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(self.attn_dim * 2, self.attn_dim),
+            nn.Dropout(dropout),
+        )
+        self.out_dim = self.num_tokens * self.attn_dim
+
+    def forward(self, tokens: list[torch.Tensor]) -> torch.Tensor:
+        # tokens: list of (B, d_i) -> (B, T, attn_dim)
+        projected = torch.stack(
+            [proj(tok) for proj, tok in zip(self.projections, tokens)], dim=1
+        )
+        h = self.norm1(projected)
+        attn_out, _ = self.attn(h, h, h, need_weights=False)
+        x = projected + attn_out
+        x = x + self.ffn(self.norm2(x))
+        return x.reshape(x.size(0), -1)
+
+
+def _build_mlp_stack(
+    in_dim: int,
+    widths: tuple[int, ...],
+    out_dim: int,
+    norm_name: str,
+    activation_cls: type[nn.Module],
+    dropout: float,
+    block_type: str = "linear",
+) -> nn.Sequential:
+    layers: list[nn.Module] = [_make_norm(norm_name, in_dim), nn.Dropout(dropout)]
+    previous = in_dim
+    for width in widths:
+        width = int(width)
+        if block_type == "res_mlp":
+            layers.append(ResMLPBlock(previous, width, norm_name, activation_cls, dropout))
+        elif block_type == "swiglu":
+            layers.append(SwiGLUBlock(previous, width, norm_name, dropout))
+        else:
+            layers.extend(
+                [
+                    nn.Linear(previous, width),
+                    _make_norm(norm_name, width),
+                    activation_cls(),
+                    nn.Dropout(dropout),
+                ]
+            )
+        previous = width
+    layers.append(nn.Linear(previous, out_dim))
+    return nn.Sequential(*layers)
 
 
 class EnsembleHead(nn.Module):
     """Unified ensemble head supporting frozen/unfrozen backbones, calibration,
-    Product-of-Experts fusion, uncertainty-aware MoE, and modality dropout."""
+    PoE fusion, uncertainty-aware MoE, ResMLP/SwiGLU blocks, cross-expert attention,
+    and SO(3)-invariant 3D Zernike + molecular shape/RDF branches."""
 
     def __init__(
         self,
@@ -185,6 +320,7 @@ class EnsembleHead(nn.Module):
         self.feature_noise = float(self.params.get("feature_noise", 0.2))
         self.backbone_dropout = float(self.params.get("backbone_dropout", 0.0))
         self.architecture = str(self.params.get("architecture", "stacked_residual"))
+        self.head_block_type = str(self.params.get("head_block_type", "linear"))
         self.fusion_temperature = float(self.params.get("fusion_temperature", 1.0))
         self.base_logit_scale = float(self.params.get("base_logit_scale", 1.0))
         self.fusion_space = str(self.params.get("fusion_space", "logits"))
@@ -197,8 +333,17 @@ class EnsembleHead(nn.Module):
             self.params.get("use_uncertainty_features", False)
             or self.architecture == "calibrated_moe"
         )
+        self.use_cross_expert_attn = bool(self.params.get("use_cross_expert_attn", False))
+        self.use_zernike_moments = bool(self.params.get("use_zernike_moments", False))
+        self.zernike_max_order = int(self.params.get("zernike_max_order", 6))
+        self.use_shape_descriptors = bool(self.params.get("use_shape_descriptors", False))
 
-        # Learnable per-backbone positive temperatures & output calibration temperature.
+        dropout = float(self.params.get("head_dropout", 0.2))
+        act_name = str(self.params.get("activation", "GELU"))
+        activation = {"ReLU": nn.ReLU, "GELU": nn.GELU, "SiLU": nn.SiLU}[act_name]
+        norm_name = str(self.params.get("normalization", "LayerNorm"))
+
+        # Optional learnable per-backbone & output calibration temperatures.
         if self.calibrate_backbones:
             self.backbone_log_temps = nn.Parameter(torch.zeros(self.num_models))
             self.output_log_temp = nn.Parameter(torch.zeros(1))
@@ -206,25 +351,56 @@ class EnsembleHead(nn.Module):
             self.backbone_log_temps = None
             self.output_log_temp = None
 
+        # Optional SO(3)-invariant 3D structural descriptor branches.
+        self.zernike_branch: nn.Module | None = None
+        zernike_out_dim = 0
+        if self.use_zernike_moments:
+            z_in = zernike_descriptor_dim(self.zernike_max_order)
+            zernike_out_dim = int(self.params.get("zernike_embed_dim", 64))
+            self.zernike_branch = nn.Sequential(
+                nn.BatchNorm1d(z_in),
+                nn.Linear(z_in, zernike_out_dim),
+                activation(),
+                nn.Dropout(dropout * 0.5),
+            )
+
+        self.shape_branch: nn.Module | None = None
+        shape_out_dim = 0
+        if self.use_shape_descriptors:
+            shape_out_dim = int(self.params.get("shape_embed_dim", 64))
+            self.shape_branch = nn.Sequential(
+                nn.BatchNorm1d(SHAPE_DESCRIPTOR_DIM),
+                nn.Linear(SHAPE_DESCRIPTOR_DIM, shape_out_dim),
+                activation(),
+                nn.Dropout(dropout * 0.5),
+            )
+
         self.backbone_feature_dims = [
             model.net.d_in + (model.glob_dim if model.global_columns else 0)
             for model in self.backbones
         ]
-        feature_size = sum(self.backbone_feature_dims)
+        struct_dim = zernike_out_dim + shape_out_dim
+
+        # Optional Cross-Expert Self-Attention over backbone (+ structural) tokens.
+        self.cross_attn: CrossExpertAttention | None = None
+        if self.use_cross_expert_attn:
+            token_dims = list(self.backbone_feature_dims)
+            if struct_dim > 0:
+                token_dims.append(struct_dim)
+            attn_dim = int(self.params.get("attn_dim", 128))
+            attn_heads = int(self.params.get("attn_heads", 4))
+            self.cross_attn = CrossExpertAttention(
+                token_dims=token_dims,
+                attn_dim=attn_dim,
+                num_heads=attn_heads,
+                dropout=min(dropout, 0.3),
+            )
+            feature_size = self.cross_attn.out_dim
+        else:
+            feature_size = sum(self.backbone_feature_dims) + struct_dim
+
         self.uncertainty_dim = 3 * self.num_models if self.use_uncertainty_features else 0
         head_in_dim = feature_size + self.uncertainty_dim
-
-        dropout = float(self.params.get("head_dropout", 0.2))
-        act_name = str(self.params.get("activation", "GELU"))
-        activation = {"ReLU": nn.ReLU, "GELU": nn.GELU, "SiLU": nn.SiLU}[act_name]
-        norm_name = str(self.params.get("normalization", "LayerNorm"))
-
-        def make_norm(dim: int) -> nn.Module:
-            if norm_name == "LayerNorm":
-                return nn.LayerNorm(dim)
-            if norm_name == "BatchNorm1d":
-                return nn.BatchNorm1d(dim)
-            return nn.Identity()
 
         self.fusion_weights: nn.Parameter | None = None
         self.gate: nn.Module | None = None
@@ -235,15 +411,15 @@ class EnsembleHead(nn.Module):
             self.fusion_weights = nn.Parameter(
                 torch.full((self.num_models,), 1.0 / self.num_models)
             )
-            res_in = self.num_classes + self.uncertainty_dim
+            res_in = self.num_classes + self.uncertainty_dim + struct_dim
             self.residual = nn.Sequential(
                 nn.Dropout(dropout),
-                make_norm(res_in),
+                _make_norm(norm_name, res_in),
                 nn.Linear(res_in, self.num_classes),
             )
         elif self.architecture == "gated_attention":
             self.gate = nn.Sequential(
-                make_norm(head_in_dim),
+                _make_norm(norm_name, head_in_dim),
                 nn.Linear(head_in_dim, self.num_models),
             )
             self.residual = nn.Sequential(
@@ -253,7 +429,7 @@ class EnsembleHead(nn.Module):
         elif self.architecture == "calibrated_moe":
             gate_hidden = int(self.params.get("gate_hidden", 64))
             self.gate = nn.Sequential(
-                make_norm(head_in_dim),
+                _make_norm(norm_name, head_in_dim),
                 nn.Dropout(dropout),
                 nn.Linear(head_in_dim, gate_hidden),
                 activation(),
@@ -262,40 +438,28 @@ class EnsembleHead(nn.Module):
             widths = tuple(
                 self.params.get("hidden_widths", self.params.get("head_widths", (128,)))
             )
-            layers: list[nn.Module] = [make_norm(head_in_dim), nn.Dropout(dropout)]
-            previous = head_in_dim
-            for width in widths:
-                width = int(width)
-                layers.extend(
-                    [
-                        nn.Linear(previous, width),
-                        make_norm(width),
-                        activation(),
-                        nn.Dropout(dropout),
-                    ]
-                )
-                previous = width
-            layers.append(nn.Linear(previous, self.num_classes))
-            self.correction = nn.Sequential(*layers)
+            self.correction = _build_mlp_stack(
+                head_in_dim,
+                widths,
+                self.num_classes,
+                norm_name,
+                activation,
+                dropout,
+                block_type=self.head_block_type,
+            )
         elif self.architecture in ("mlp", "stacked_residual"):
             widths = tuple(
                 self.params.get("hidden_widths", self.params.get("head_widths", ()))
             )
-            layers = [make_norm(head_in_dim), nn.Dropout(dropout)]
-            previous = head_in_dim
-            for width in widths:
-                width = int(width)
-                layers.extend(
-                    [
-                        nn.Linear(previous, width),
-                        make_norm(width),
-                        activation(),
-                        nn.Dropout(dropout),
-                    ]
-                )
-                previous = width
-            layers.append(nn.Linear(previous, self.num_classes))
-            self.correction = nn.Sequential(*layers)
+            self.correction = _build_mlp_stack(
+                head_in_dim,
+                widths,
+                self.num_classes,
+                norm_name,
+                activation,
+                dropout,
+                block_type=self.head_block_type,
+            )
         else:
             raise ValueError(
                 f"Unknown head architecture {self.architecture!r}; expected one of "
@@ -314,7 +478,14 @@ class EnsembleHead(nn.Module):
         for param in (self.fusion_weights, self.backbone_log_temps, self.output_log_temp):
             if param is not None:
                 params.append(param)
-        for module in (self.gate, self.residual, self.correction):
+        for module in (
+            self.zernike_branch,
+            self.shape_branch,
+            self.cross_attn,
+            self.gate,
+            self.residual,
+            self.correction,
+        ):
             if module is not None:
                 params.extend(module.parameters())
         return params
@@ -333,8 +504,10 @@ class EnsembleHead(nn.Module):
         values = (values - model.global_mean) / model.global_std
         return values[:, model.global_columns]
 
-    def extract_backbone_outputs(self, sources) -> tuple[list[torch.Tensor], torch.Tensor]:
-        """Run all backbones and return ``(per_backbone_features, stacked_logits)``."""
+    def extract_backbone_outputs(
+        self, sources
+    ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor | None]:
+        """Run all backbones and optional SO(3)-invariant structural extractors."""
         features, logits = [], []
         grad_enabled = self._backbones_trainable and self.training
         with torch.set_grad_enabled(grad_enabled):
@@ -344,25 +517,39 @@ class EnsembleHead(nn.Module):
                     encoded = encoded.detach()
                 features.append(encoded)
                 logits.append(model.head(encoded))
-        return features, torch.stack(logits, dim=0)  # (M, B, C)
+
+        struct_emb: torch.Tensor | None = None
+        if self.zernike_branch is not None or self.shape_branch is not None:
+            # Use the densest point cloud among the sources (e.g. 2000pts in 500/1000/2000).
+            densest_x = max(sources, key=lambda pair: pair[0].shape[1])[0]
+            struct_parts = []
+            if self.zernike_branch is not None:
+                z_raw = compute_zernike_descriptors(
+                    densest_x, max_order=self.zernike_max_order
+                )
+                struct_parts.append(self.zernike_branch(z_raw))
+            if self.shape_branch is not None:
+                s_raw = compute_shape_descriptors(densest_x)
+                struct_parts.append(self.shape_branch(s_raw))
+            struct_emb = torch.cat(struct_parts, dim=-1)
+
+        return features, torch.stack(logits, dim=0), struct_emb
 
     def _apply_backbone_dropout(
         self,
         features: list[torch.Tensor],
         stacked_logits: torch.Tensor,
     ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor | None]:
-        """Modality/backbone dropout: randomly drop backbones per sample while keeping >=1 active."""
         if not (self.training and self.backbone_dropout > 0.0 and self.num_models > 1):
             return features, stacked_logits, None
         bsz = stacked_logits.size(1)
         device = stacked_logits.device
         keep = torch.rand(self.num_models, bsz, device=device) >= self.backbone_dropout
-        # Guarantee at least one backbone survives for every sample.
         none_kept = ~keep.any(dim=0)
         if none_kept.any():
             forced = torch.randint(0, self.num_models, (bsz,), device=device)
             keep[forced, torch.arange(bsz, device=device)] |= none_kept
-        keep_f = keep.to(stacked_logits.dtype)  # (M, B)
+        keep_f = keep.to(stacked_logits.dtype)
         scale = self.num_models / keep_f.sum(dim=0, keepdim=True).clamp_min(1.0)
         masked_features = [
             feat * (keep_f[m] * scale[0]).unsqueeze(-1)
@@ -374,6 +561,7 @@ class EnsembleHead(nn.Module):
         self,
         features: list[torch.Tensor],
         stacked_logits: torch.Tensor,
+        struct_emb: torch.Tensor | None = None,
         mix_perm: torch.Tensor | None = None,
         mix_lam: float | None = None,
     ) -> torch.Tensor:
@@ -381,64 +569,76 @@ class EnsembleHead(nn.Module):
             features, stacked_logits
         )
 
-        # Optional per-backbone learnable temperature scaling before fusion.
         if self.backbone_log_temps is not None:
             temps = torch.exp(self.backbone_log_temps.clamp(-2.5, 2.5)).view(-1, 1, 1)
             cal_logits = stacked_logits / temps
         else:
             cal_logits = stacked_logits
 
-        # Compute uncertainty stats from calibrated logits BEFORE fusion space conversion.
         uncertainty = (
             _uncertainty_descriptors(cal_logits)
             if self.use_uncertainty_features
             else None
         )
 
-        # Fusion space: raw logits vs log-probabilities (Product of Experts).
         if self.fusion_space == "log_probs":
             fused_inputs = F.log_softmax(cal_logits, dim=-1)
         else:
             fused_inputs = cal_logits
 
-        concat_features = torch.cat(features, dim=-1)
+        if self.cross_attn is not None:
+            tokens = list(features)
+            if struct_emb is not None:
+                tokens.append(struct_emb)
+            combined_features = self.cross_attn(tokens)
+        else:
+            parts = list(features)
+            if struct_emb is not None:
+                parts.append(struct_emb)
+            combined_features = torch.cat(parts, dim=-1)
+
         if self.training and self.feature_noise > 0:
-            std = concat_features.std(dim=0, keepdim=True)
-            concat_features = concat_features + (
-                self.feature_noise * std * torch.randn_like(concat_features)
+            std = combined_features.std(dim=0, keepdim=True)
+            combined_features = combined_features + (
+                self.feature_noise * std * torch.randn_like(combined_features)
             )
 
-        # Optional manifold mixup on concatenated features, fused inputs, and uncertainty.
         if mix_perm is not None and mix_lam is not None:
-            concat_features = mix_lam * concat_features + (1.0 - mix_lam) * concat_features[mix_perm]
-            fused_inputs = mix_lam * fused_inputs + (1.0 - mix_lam) * fused_inputs[:, mix_perm, :]
+            combined_features = (
+                mix_lam * combined_features + (1.0 - mix_lam) * combined_features[mix_perm]
+            )
+            fused_inputs = (
+                mix_lam * fused_inputs + (1.0 - mix_lam) * fused_inputs[:, mix_perm, :]
+            )
             if uncertainty is not None:
                 uncertainty = mix_lam * uncertainty + (1.0 - mix_lam) * uncertainty[mix_perm]
+            if struct_emb is not None:
+                struct_emb = mix_lam * struct_emb + (1.0 - mix_lam) * struct_emb[mix_perm]
 
         head_input = (
-            torch.cat([concat_features, uncertainty], dim=-1)
+            torch.cat([combined_features, uncertainty], dim=-1)
             if uncertainty is not None
-            else concat_features
+            else combined_features
         )
 
         if self.architecture == "weighted_fusion":
             assert self.fusion_weights is not None and self.residual is not None
             weights = torch.softmax(self.fusion_weights / self.fusion_temperature, dim=0)
             if keep_mask is not None:
-                w = weights.unsqueeze(1) * keep_mask  # (M, B)
+                w = weights.unsqueeze(1) * keep_mask
                 w = w / w.sum(dim=0, keepdim=True).clamp_min(1e-8)
                 base = torch.einsum("mb,mbc->bc", w, fused_inputs) * self.base_logit_scale
             else:
                 base = torch.einsum("m,mbc->bc", weights, fused_inputs) * self.base_logit_scale
-            res_in = (
-                torch.cat([base, uncertainty], dim=-1)
-                if uncertainty is not None
-                else base
-            )
-            out = base + self.residual(res_in)
+            res_parts = [base]
+            if uncertainty is not None:
+                res_parts.append(uncertainty)
+            if struct_emb is not None:
+                res_parts.append(struct_emb)
+            out = base + self.residual(torch.cat(res_parts, dim=-1))
         elif self.architecture == "gated_attention":
             assert self.gate is not None and self.residual is not None
-            gate_logits = self.gate(head_input) / self.fusion_temperature  # (B, M)
+            gate_logits = self.gate(head_input) / self.fusion_temperature
             if keep_mask is not None:
                 gate_logits = gate_logits.masked_fill(keep_mask.t() == 0, -1e9)
             gates = torch.softmax(gate_logits, dim=-1)
@@ -446,7 +646,7 @@ class EnsembleHead(nn.Module):
             out = base + self.residual(head_input)
         elif self.architecture == "calibrated_moe":
             assert self.gate is not None and self.correction is not None
-            gate_logits = self.gate(head_input) / self.fusion_temperature  # (B, M)
+            gate_logits = self.gate(head_input) / self.fusion_temperature
             if keep_mask is not None:
                 gate_logits = gate_logits.masked_fill(keep_mask.t() == 0, -1e9)
             gates = torch.softmax(gate_logits, dim=-1)
@@ -466,8 +666,8 @@ class EnsembleHead(nn.Module):
         return out
 
     def forward(self, sources):
-        features, stacked_logits = self.extract_backbone_outputs(sources)
-        return self.forward_from_extracted(features, stacked_logits)
+        features, stacked_logits, struct_emb = self.extract_backbone_outputs(sources)
+        return self.forward_from_extracted(features, stacked_logits, struct_emb=struct_emb)
 
 
 class EnsembleHeadModule(pl.LightningModule):
@@ -552,14 +752,17 @@ class EnsembleHeadModule(pl.LightningModule):
         sources, y = batch
         y = y.view(-1)
         if self.mixup_alpha > 0.0 and y.size(0) > 1:
-            # Deterministic Beta(alpha, alpha) draw on CPU via global PyTorch RNG.
             lam = float(
                 torch.distributions.Beta(self.mixup_alpha, self.mixup_alpha).sample().item()
             )
             perm = torch.randperm(y.size(0), device="cpu").to(y.device)
-            features, stacked_logits = self.head.extract_backbone_outputs(sources)
+            features, stacked_logits, struct_emb = self.head.extract_backbone_outputs(sources)
             logits = self.head.forward_from_extracted(
-                features, stacked_logits, mix_perm=perm, mix_lam=lam
+                features,
+                stacked_logits,
+                struct_emb=struct_emb,
+                mix_perm=perm,
+                mix_lam=lam,
             )
             loss = lam * self._training_objective(logits, y) + (
                 1.0 - lam

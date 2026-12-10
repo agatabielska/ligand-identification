@@ -38,6 +38,7 @@ from src.scripts.train import build_spectral_training
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG_PATH = Path(__file__).with_name("config.yaml")
+DEFAULT_SEARCH_SPACE_PATH = Path(__file__).with_name("hpo_search_space.yaml")
 WANDB_BASE_URL = "https://api.wandb.ai"
 
 
@@ -187,6 +188,12 @@ def _arguments() -> argparse.Namespace:
         default=ROOT,
         help="Directory where the Optuna SQLite database is stored.",
     )
+    parser.add_argument(
+        "--search-space",
+        type=Path,
+        default=None,
+        help="YAML file defining the Optuna search space with enabled/disabled toggles (defaults to hpo_search_space.yaml).",
+    )
     return parser.parse_args()
 
 
@@ -231,6 +238,13 @@ def _load_experiment(args: argparse.Namespace) -> DictConfig:
         args.wandb_final_project = str(
             experiment.get("wandb", {}).get("step4_final_project") or args.wandb_project
         )
+    if args.search_space is None:
+        cfg_space = hpo_cfg.get("search_space")
+        if cfg_space:
+            p = Path(cfg_space)
+            args.search_space = p if p.is_absolute() else CONFIG_PATH.parent / p
+        else:
+            args.search_space = DEFAULT_SEARCH_SPACE_PATH
     return experiment
 
 
@@ -267,114 +281,213 @@ def _load_pretrained_backbones(experiment: DictConfig, device):
     return models
 
 
-def _suggest_head(trial: optuna.Trial, epochs: int, hpo_cfg: DictConfig) -> dict:
-    architecture = trial.suggest_categorical(
-        "architecture",
-        [
-            "stacked_residual",
-            "mlp",
-            "weighted_fusion",
-            "gated_attention",
-            "calibrated_moe",
-        ],
-    )
-    hidden_widths: list[int] = []
-    gate_hidden = 64
-    if architecture == "mlp":
-        n_layers = trial.suggest_int("n_hidden_layers", 1, 3)
-        hidden_widths = [
-            trial.suggest_int(f"hidden_width_{i}", 64, 512, log=True)
-            for i in range(n_layers)
-        ]
-    elif architecture in ("stacked_residual", "calibrated_moe"):
-        n_layers = trial.suggest_int("n_hidden_layers", 0, 2)
-        hidden_widths = [
-            trial.suggest_int(f"hidden_width_{i}", 64, 512, log=True)
-            for i in range(n_layers)
-        ]
-        if architecture == "calibrated_moe":
-            gate_hidden = trial.suggest_int("gate_hidden", 32, 128, log=True)
+def load_search_space(path: Path) -> dict[str, dict]:
+    """Load and validate the YAML-defined Optuna head search space."""
+    if not path.is_file():
+        raise FileNotFoundError(f"HPO search-space YAML not found: {path}")
+    raw = OmegaConf.to_container(OmegaConf.load(path), resolve=True)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Search space {path} must be a YAML mapping.")
+    return raw
 
-    ls_min = float(hpo_cfg.get("label_smoothing_min", 0.0))
-    ls_max = float(hpo_cfg.get("label_smoothing_max", 0.15))
-    unfreeze_min = int(hpo_cfg.get("unfreeze_epoch_min", 0))
-    unfreeze_max = min(
-        int(hpo_cfg.get("unfreeze_epoch_max", max(1, epochs // 2))),
-        max(0, epochs - 1),
-    )
-    scale_min = float(hpo_cfg.get("backbone_lr_scale_min", 1e-3))
-    scale_max = float(hpo_cfg.get("backbone_lr_scale_max", 0.3))
 
-    unfreeze_backbones = trial.suggest_categorical("unfreeze_backbones", [False, True])
-    if unfreeze_backbones:
-        unfreeze_epoch: int | None = trial.suggest_int(
-            "unfreeze_epoch", unfreeze_min, max(unfreeze_min, unfreeze_max)
-        )
-        backbone_lr_scale = trial.suggest_float(
-            "backbone_lr_scale", scale_min, scale_max, log=True
-        )
+def _condition_met(when: dict | None, resolved: dict) -> bool:
+    if not when:
+        return True
+    for key, expected in when.items():
+        actual = resolved.get(key)
+        if isinstance(expected, (list, tuple, set)):
+            if actual not in expected:
+                return False
+        else:
+            if actual != expected:
+                return False
+    return True
+
+
+def _finalize_head_dict(raw_params: dict, epochs: int) -> dict:
+    """Normalize flat sampled/reconstructed YAML params into EnsembleHeadModule kwargs."""
+    params = dict(raw_params)
+    arch = str(params.get("architecture", "mlp"))
+    if arch in ("mlp", "stacked_residual", "calibrated_moe"):
+        n_layers = int(params.get("n_hidden_layers", 0))
+        widths = [int(params[f"hidden_width_{i}"]) for i in range(n_layers)]
+        params["hidden_widths"] = widths
     else:
-        unfreeze_epoch = None
-        backbone_lr_scale = 0.0
+        params["hidden_widths"] = []
 
-    calibrate_backbones = trial.suggest_categorical("calibrate_backbones", [False, True])
-    fusion_space = trial.suggest_categorical("fusion_space", ["logits", "log_probs"])
-    use_uncertainty_features = (
-        True
-        if architecture == "calibrated_moe"
-        else trial.suggest_categorical("use_uncertainty_features", [False, True])
-    )
-    backbone_dropout = trial.suggest_float("backbone_dropout", 0.0, 0.25)
+    if not bool(params.get("unfreeze_backbones", False)):
+        params["unfreeze_epoch"] = None
+        params["backbone_lr_scale"] = 0.0
+    elif params.get("unfreeze_epoch") is not None:
+        params["unfreeze_epoch"] = int(params["unfreeze_epoch"])
+        params["backbone_lr_scale"] = float(params.get("backbone_lr_scale", 0.1))
 
-    use_soft_rank = trial.suggest_categorical("use_soft_rank", [False, True])
-    if use_soft_rank:
-        soft_rank_weight = trial.suggest_float("soft_rank_weight", 0.02, 0.4, log=True)
-        soft_rank_temp = trial.suggest_float("soft_rank_temp", 0.5, 2.0)
-    else:
-        soft_rank_weight = 0.0
-        soft_rank_temp = 1.0
+    if not bool(params.get("use_soft_rank", False)):
+        params["soft_rank_weight"] = 0.0
+        params["soft_rank_temp"] = 1.0
+    if not bool(params.get("use_mixup", False)):
+        params["mixup_alpha"] = 0.0
+    if arch == "calibrated_moe":
+        params["use_uncertainty_features"] = True
 
-    use_mixup = trial.suggest_categorical("use_mixup", [False, True])
-    mixup_alpha = (
-        trial.suggest_float("mixup_alpha", 0.1, 0.4) if use_mixup else 0.0
-    )
+    params.setdefault("scheduler_patience", 3)
+    params["epochs"] = int(epochs)
+    return params
 
-    return {
-        "architecture": architecture,
-        "hidden_widths": hidden_widths,
-        "gate_hidden": gate_hidden,
-        "head_dropout": trial.suggest_float("head_dropout", 0.1, 0.6),
-        "weight_decay": trial.suggest_float("weight_decay", 1e-5, 1e-1, log=True),
-        "normalization": trial.suggest_categorical(
-            "normalization", ["LayerNorm", "BatchNorm1d", "None"]
+
+def _suggest_head(
+    trial: optuna.Trial,
+    epochs: int,
+    search_space: dict[str, dict],
+) -> dict:
+    """Sample all enabled & active parameters defined in ``hpo_search_space.yaml``."""
+    resolved: dict = {}
+    for name, spec in search_space.items():
+        if not isinstance(spec, dict):
+            continue
+        enabled = bool(spec.get("enabled", True))
+        active = _condition_met(spec.get("when"), resolved)
+        if not enabled or not active:
+            resolved[name] = spec.get("default")
+            continue
+
+        kind = str(spec["type"]).lower()
+        if kind == "categorical":
+            resolved[name] = trial.suggest_categorical(name, list(spec["values"]))
+        elif kind == "int":
+            low = int(spec["low"])
+            high = int(spec["high"])
+            if spec.get("cap_by_epochs_minus_1"):
+                high = min(high, max(0, int(epochs) - 1))
+            high = max(low, high)
+            step = int(spec.get("step", 1))
+            log = bool(spec.get("log", False))
+            if log:
+                resolved[name] = trial.suggest_int(name, low, high, log=True)
+            else:
+                resolved[name] = trial.suggest_int(name, low, high, step=step)
+        elif kind == "float":
+            low = float(spec["low"])
+            high = float(spec["high"])
+            log = bool(spec.get("log", False))
+            step = spec.get("step")
+            if step is not None:
+                resolved[name] = trial.suggest_float(name, low, high, step=float(step))
+            else:
+                resolved[name] = trial.suggest_float(name, low, high, log=log)
+        else:
+            raise ValueError(f"Unsupported search-space type {kind!r} for {name!r}.")
+
+    return _finalize_head_dict(resolved, epochs)
+
+
+def _filter_enqueue_preset(preset: dict, search_space: dict[str, dict], epochs: int) -> dict:
+    """Keep only keys that are enabled and active under the current search-space YAML."""
+    filtered: dict = {}
+    resolved: dict = {}
+    for name, spec in search_space.items():
+        if not isinstance(spec, dict):
+            continue
+        enabled = bool(spec.get("enabled", True))
+        active = _condition_met(spec.get("when"), resolved)
+        val = preset.get(name, spec.get("default"))
+        if enabled and active and name in preset:
+            if spec.get("cap_by_epochs_minus_1") and val is not None:
+                val = min(int(val), max(0, int(epochs) - 1))
+            filtered[name] = val
+            resolved[name] = val
+        else:
+            resolved[name] = spec.get("default")
+    return filtered
+
+
+def _build_and_print_ablation_report(
+    study: optuna.Study,
+    search_space: dict[str, dict],
+    checkpoint_dir: Path,
+) -> dict:
+    """Summarize ON-vs-OFF / categorical ablation performance and parameter importances."""
+    ablation_summary: dict[str, dict] = {}
+    for name, spec in search_space.items():
+        if not isinstance(spec, dict) or not spec.get("enabled", True):
+            continue
+        if str(spec.get("type", "")).lower() != "categorical":
+            continue
+        by_val: dict[str, dict] = {}
+        for t in study.trials:
+            if name not in t.params:
+                continue
+            val_key = str(t.params[name])
+            bucket = by_val.setdefault(
+                val_key,
+                {"complete": 0, "pruned": 0, "values": [], "mean_ranks": []},
+            )
+            if t.state == optuna.trial.TrialState.COMPLETE and t.value is not None:
+                bucket["complete"] += 1
+                bucket["values"].append(float(t.value))
+                mr = (t.user_attrs.get("best_metrics") or {}).get("val_mean_rank")
+                if mr is not None:
+                    bucket["mean_ranks"].append(float(mr))
+            elif t.state == optuna.trial.TrialState.PRUNED:
+                bucket["pruned"] += 1
+
+        if by_val:
+            formatted = {}
+            for val_key, bucket in sorted(by_val.items()):
+                vals = bucket["values"]
+                mrs = bucket["mean_ranks"]
+                formatted[val_key] = {
+                    "complete": bucket["complete"],
+                    "pruned": bucket["pruned"],
+                    "best_objective": min(vals) if vals else None,
+                    "mean_objective": (sum(vals) / len(vals)) if vals else None,
+                    "best_mean_rank": min(mrs) if mrs else None,
+                }
+            ablation_summary[name] = formatted
+
+    importances: dict[str, float] = {}
+    completed_trials = [
+        t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE
+    ]
+    if len(completed_trials) >= 4:
+        try:
+            importances = {
+                k: float(v)
+                for k, v in optuna.importance.get_param_importances(study).items()
+            }
+        except Exception:
+            importances = {}
+
+    report = {
+        "study_name": study.study_name,
+        "n_complete": len(completed_trials),
+        "n_pruned": sum(
+            1 for t in study.trials if t.state == optuna.trial.TrialState.PRUNED
         ),
-        "activation": trial.suggest_categorical("activation", ["ReLU", "GELU", "SiLU"]),
-        "learning_rate": trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True),
-        "scheduler": trial.suggest_categorical(
-            "scheduler", ["CosineAnnealingLR", "ReduceLROnPlateau"]
-        ),
-        "scheduler_patience": 3,
-        "fusion_temperature": trial.suggest_float("fusion_temperature", 0.1, 3.0, log=True),
-        "base_logit_scale": trial.suggest_float("base_logit_scale", 0.5, 2.0),
-        "feature_noise": trial.suggest_float("feature_noise", 0.0, 0.3),
-        "class_weighting": trial.suggest_categorical(
-            "class_weighting", ["none", "inverse_sqrt", "inverse"]
-        ),
-        "label_smoothing": trial.suggest_float("label_smoothing", ls_min, ls_max),
-        "unfreeze_backbones": unfreeze_backbones,
-        "unfreeze_epoch": unfreeze_epoch,
-        "backbone_lr_scale": backbone_lr_scale,
-        "calibrate_backbones": calibrate_backbones,
-        "fusion_space": fusion_space,
-        "use_uncertainty_features": use_uncertainty_features,
-        "backbone_dropout": backbone_dropout,
-        "use_soft_rank": use_soft_rank,
-        "soft_rank_weight": soft_rank_weight,
-        "soft_rank_temp": soft_rank_temp,
-        "use_mixup": use_mixup,
-        "mixup_alpha": mixup_alpha,
-        "epochs": epochs,
+        "best_trial": study.best_trial.number if completed_trials else None,
+        "best_value": float(study.best_value) if completed_trials else None,
+        "ablations": ablation_summary,
+        "param_importances": importances,
     }
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    (checkpoint_dir / "ablation_report.json").write_text(json.dumps(report, indent=2))
+
+    print("\n=== Optuna Ablation Summary ===")
+    for param_name, buckets in ablation_summary.items():
+        parts = []
+        for val_key, stats in buckets.items():
+            best_s = f"{stats['best_objective']:.4f}" if stats["best_objective"] is not None else "-"
+            mr_s = f"{stats['best_mean_rank']:.2f}" if stats["best_mean_rank"] is not None else "-"
+            parts.append(
+                f"{val_key}: best={best_s}, mean_rank={mr_s} "
+                f"(done={stats['complete']}, pruned={stats['pruned']})"
+            )
+        print(f"  {param_name:26s} | " + " ; ".join(parts))
+    if importances:
+        top_imp = list(importances.items())[:10]
+        print("  Top parameter importances: " + ", ".join(f"{k}={v:.3f}" for k, v in top_imp))
+    return report
 
 
 def _study_storage(args: argparse.Namespace) -> str:
@@ -393,6 +506,14 @@ def tune(experiment: DictConfig, args: argparse.Namespace) -> optuna.Study:
     backbones = _load_pretrained_backbones(experiment, device)
     num_classes = int(train_loader.num_classes)
     hpo_cfg = experiment.get("hpo", OmegaConf.create({}))
+    search_space = load_search_space(args.search_space)
+    enabled_params = [
+        k for k, v in search_space.items() if isinstance(v, dict) and v.get("enabled", True)
+    ]
+    print(
+        f"Loaded search space {args.search_space} "
+        f"({len(enabled_params)} enabled parameters)"
+    )
 
     metric, direction = {
         "accuracy": ("val_acc", "maximize"),
@@ -419,14 +540,16 @@ def tune(experiment: DictConfig, args: argparse.Namespace) -> optuna.Study:
     if enqueue_list and len(study.trials) == 0:
         for preset in enqueue_list:
             if isinstance(preset, dict):
-                study.enqueue_trial(preset)
+                filtered = _filter_enqueue_preset(preset, search_space, args.epochs)
+                if filtered:
+                    study.enqueue_trial(filtered)
 
     def objective(trial: optuna.Trial) -> float:
         trial_seed = args.seed + trial.number
         set_seed(trial_seed)
         pl.seed_everything(trial_seed, workers=True)
 
-        params = _suggest_head(trial, args.epochs, hpo_cfg)
+        params = _suggest_head(trial, args.epochs, search_space)
         logger = WandbLogger(
             project=args.wandb_hpo_project,
             name=f"{args.study_name}-trial-{trial.number:03d}",
@@ -551,6 +674,9 @@ def tune(experiment: DictConfig, args: argparse.Namespace) -> optuna.Study:
             wandb_run.finish()
 
     study.optimize(objective, n_trials=args.n_trials)
+    _build_and_print_ablation_report(
+        study, search_space, ROOT / "checkpoints" / args.study_name
+    )
     print(
         json.dumps(
             {
@@ -887,75 +1013,31 @@ def retrain_bases(
     return retrained_checkpoints, schedules
 
 
-def _final_head_params(study: optuna.Study) -> tuple[dict, list[float] | None]:
+def _final_head_params(
+    study: optuna.Study,
+    search_space: dict[str, dict] | None = None,
+) -> tuple[dict, list[float] | None]:
     best_trial = study.best_trial
-    params = dict(best_trial.params)
-    required_params = {
-        "architecture",
-        "head_dropout",
-        "weight_decay",
-        "normalization",
-        "activation",
-        "learning_rate",
-        "scheduler",
-        "fusion_temperature",
-        "base_logit_scale",
-        "feature_noise",
-        "class_weighting",
-        "label_smoothing",
-    }
-    missing_params = sorted(required_params.difference(params))
-    if missing_params:
-        raise ValueError(
-            f"Optuna study {study.study_name!r} best trial {best_trial.number} "
-            f"is missing final-head parameters: {', '.join(missing_params)}."
-        )
-
-    if params["architecture"] in ("mlp", "stacked_residual", "calibrated_moe"):
-        n_layers = int(params.get("n_hidden_layers", 0))
-        width_keys = sorted(
-            (key for key in params if key.startswith("hidden_width_")),
-            key=lambda key: int(key.rsplit("_", 1)[1]),
-        )
-        if len(width_keys) != n_layers:
-            raise ValueError(
-                f"Trial {best_trial.number} has {len(width_keys)} hidden widths "
-                f"but n_hidden_layers={n_layers}."
-            )
-        params["hidden_widths"] = tuple(int(params.pop(key)) for key in width_keys)
-    else:
-        params["hidden_widths"] = ()
-
-    params["gate_hidden"] = int(params.get("gate_hidden", 64))
-    params["calibrate_backbones"] = bool(params.get("calibrate_backbones", False))
-    params["fusion_space"] = str(params.get("fusion_space", "logits"))
-    params["use_uncertainty_features"] = bool(
-        params.get("use_uncertainty_features", params["architecture"] == "calibrated_moe")
-    )
-    params["backbone_dropout"] = float(params.get("backbone_dropout", 0.0))
-
-    if bool(params.get("use_soft_rank", False)):
-        params["soft_rank_weight"] = float(params["soft_rank_weight"])
-        params["soft_rank_temp"] = float(params.get("soft_rank_temp", 1.0))
-    else:
-        params["soft_rank_weight"] = 0.0
-        params["soft_rank_temp"] = 1.0
-
-    if bool(params.get("use_mixup", False)):
-        params["mixup_alpha"] = float(params["mixup_alpha"])
-    else:
-        params["mixup_alpha"] = 0.0
-
-    unfreeze_backbones = bool(params.get("unfreeze_backbones", False))
-    if unfreeze_backbones:
-        params["unfreeze_epoch"] = int(params["unfreeze_epoch"])
-        params["backbone_lr_scale"] = float(params["backbone_lr_scale"])
-    else:
-        params["unfreeze_epoch"] = None
-        params["backbone_lr_scale"] = 0.0
-
+    raw_trial = dict(best_trial.params)
     best_epochs = _best_head_epochs(best_trial, study.direction.name.lower())
-    params["epochs"] = best_epochs
+
+    # Merge with search-space defaults so disabled (frozen) parameters are preserved.
+    resolved: dict = {}
+    if search_space is not None:
+        for name, spec in search_space.items():
+            if not isinstance(spec, dict):
+                continue
+            if name in raw_trial:
+                resolved[name] = raw_trial[name]
+            else:
+                resolved[name] = spec.get("default")
+        # Keep any extra keys stored on the trial (for backward compatibility).
+        for name, val in raw_trial.items():
+            resolved.setdefault(name, val)
+    else:
+        resolved = raw_trial
+
+    params = _finalize_head_dict(resolved, best_epochs)
     for key in ("head_dropout", "weight_decay", "learning_rate", "label_smoothing"):
         params[key] = float(params[key])
 
@@ -973,7 +1055,8 @@ def retrain_head_and_test(
     base_schedules: list[dict],
 ):
     best_trial = study.best_trial
-    params, lr_history = _final_head_params(study)
+    search_space = load_search_space(args.search_space)
+    params, lr_history = _final_head_params(study, search_space=search_space)
 
     set_seed(args.seed)
     pl.seed_everything(args.seed, workers=True)
