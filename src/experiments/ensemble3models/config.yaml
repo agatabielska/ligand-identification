@@ -42,26 +42,28 @@ loss:
   label_smoothing: 0.1
 
 # Default ensemble head parameters for Step 1 architecture comparison (Option A).
-# Edit these values freely to adjust the Step 1 default head baseline.
+# Seeded from prior best loss-optimized head (optimize_head_ensemble Trial 24).
 ensemble:
   name: stacked-head
-  architecture: stacked_residual
+  architecture: mlp
   epochs: 50
   patience: 10
   unfreeze_epoch: 10
-  learning_rate: 0.001
+  learning_rate: 0.0003991767365566907
   backbone_lr_scale: 0.1
-  weight_decay: 0.00005
-  feature_noise: 0.5
-  head_widths: []
-  head_dropout: 0.2
-  normalization: LayerNorm
-  activation: GELU
-  scheduler: ReduceLROnPlateau
+  weight_decay: 0.00047440238739874835
+  feature_noise: 0.2423403491563792
+  head_widths: [82]
+  head_dropout: 0.34295926878290917
+  normalization: BatchNorm1d
+  activation: ReLU
+  scheduler: CosineAnnealingLR
   scheduler_patience: 2
-  fusion_temperature: 1.0
-  base_logit_scale: 1.0
-  loss: ${loss}
+  fusion_temperature: 0.11057047918475685
+  base_logit_scale: 1.457464837468689
+  loss:
+    name: baseline
+    label_smoothing: 0.0022005254858664227
 
 # Step 3 Optuna head optimization settings (minimizes unweighted val_loss).
 hpo:
@@ -75,8 +77,41 @@ hpo:
   unfreeze_epoch_max: 25
   backbone_lr_scale_min: 0.001
   backbone_lr_scale_max: 0.3
-  # Optional list of initial Optuna trial param dicts to evaluate first (Trial 0..k).
-  enqueue_trials: []
+  # Warm-start Optuna with prior best loss-optimized head (Trial 24):
+  # Trial 0 = frozen backbones, Trial 1 = unfreeze at epoch 10.
+  enqueue_trials:
+    - architecture: mlp
+      n_hidden_layers: 1
+      hidden_width_0: 82
+      head_dropout: 0.34295926878290917
+      weight_decay: 0.00047440238739874835
+      normalization: BatchNorm1d
+      activation: ReLU
+      learning_rate: 0.0003991767365566907
+      scheduler: CosineAnnealingLR
+      fusion_temperature: 0.11057047918475685
+      base_logit_scale: 1.457464837468689
+      feature_noise: 0.2423403491563792
+      class_weighting: none
+      label_smoothing: 0.0022005254858664227
+      unfreeze_backbones: false
+    - architecture: mlp
+      n_hidden_layers: 1
+      hidden_width_0: 82
+      head_dropout: 0.34295926878290917
+      weight_decay: 0.00047440238739874835
+      normalization: BatchNorm1d
+      activation: ReLU
+      learning_rate: 0.0003991767365566907
+      scheduler: CosineAnnealingLR
+      fusion_temperature: 0.11057047918475685
+      base_logit_scale: 1.457464837468689
+      feature_noise: 0.2423403491563792
+      class_weighting: none
+      label_smoothing: 0.0022005254858664227
+      unfreeze_backbones: true
+      unfreeze_epoch: 10
+      backbone_lr_scale: 0.1
 
 # =============================================================================
 # Reusable spectral backbone presets (YAML anchors)
