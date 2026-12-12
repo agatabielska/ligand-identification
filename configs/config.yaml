@@ -7,6 +7,7 @@ data:
   max_points: 2000
   
 train:
+  use_train_val: true
   out_channels: 79
   normalize_data: true
   gradient_clip_val: null
