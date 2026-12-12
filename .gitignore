@@ -21,8 +21,7 @@ ensemble*.out
 log_*.txt
 run_*.out
 logs/
-results/
-
+*_DEPRECATED/
 # MinkLoc-generated files
 /minkloc/data/
 /minkloc/logs/
