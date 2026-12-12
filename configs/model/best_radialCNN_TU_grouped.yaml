@@ -1,4 +1,5 @@
 type: radialCNN
+epochs: 38
 in_channels: 3
 kernel_size: 3
 

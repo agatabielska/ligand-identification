@@ -1,5 +1,5 @@
 defaults:
-  - model: spectral
+  - model: best_spectral_UP_grouped
   - machine: hpc
   - _self_
 
@@ -7,7 +7,6 @@ data:
   max_points: 2000
   
 train:
-  epochs: 25
   out_channels: 79
   normalize_data: true
   gradient_clip_val: null

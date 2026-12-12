@@ -1,4 +1,5 @@
 type: spectral
+epochs: 10
 
 triples: nonzero
 reflection_equivariant: true

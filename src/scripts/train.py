@@ -84,7 +84,7 @@ def run_training(cfg: DictConfig):
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     early_stopping = cfg.train.early_stopping
     trainer = pl.Trainer(
-        max_epochs=cfg.train.epochs,
+        max_epochs=cfg.model.epochs,
         callbacks=[
             ModelCheckpoint(
                 monitor=early_stopping.monitor,
