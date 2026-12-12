@@ -10,10 +10,10 @@ sync the project dependencies:
 uv sync
 ```
 
-The default configuration expects this dataset layout:
+Preprocessed datasets contain these splits:
 
 ```text
-data/unthresholded_transform_probabilistic/
+data/<dataset>/
 ├── train/
 ├── val/
 └── test/
@@ -38,9 +38,9 @@ uv run -m src.scripts.preprocess \
   --transform-stack uniform
 ```
 
-### Unthresholded data
+### Unthresholded probabilistic data
 
-Trim the unthresholded blobs, then preprocess them with probabilistic sampling:
+Trim the raw blobs, then preprocess them with probabilistic sampling:
 
 ```bash
 uv run -m src.scripts.trim_unthresholded
@@ -50,49 +50,16 @@ uv run -m src.scripts.preprocess \
   --transform-stack probabilistic
 ```
 
-## Run the default model
+For larger UP datasets, pass `--max-points N` during preprocessing and use the matching generated data directory and `data.max_points=N` when training.
 
-The default configuration (`configs/config.yaml`) trains the spectral model
-with 2,000 points. It reads `data/unthresholded_transform_probabilistic/`,
-which must contain `train/`, `val/`, and `test/` splits. Start training with:
+## Run training
 
-```bash
-uv run -m src.scripts.train
-```
+Run `uv run -m src.scripts.train` with a model preset from
+`configs/model/`; train+validation is enabled by default, or use
+`train.use_train_val=false` to retain a separate validation split.
 
-## Configure other runs
-
-Use Hydra overrides on the training command, or edit the YAML presets in
-`configs/`. The main settings are:
-
-| Setting | Examples | Purpose |
-|---|---|---|
-| `model` | `spectral`, `radialCNN` | Select the model family |
-| `paths.data_dir` | `data/unthresholded_transform_probabilistic` | Select dataset |
-| `data.max_points` | `2000`, `4000`, `10000`, `25000` | Set the input point budget |
-| `model.use_globals` | `all`, `none` | Enable or disable global features for the spectral model |
-| `train.epochs`, `random_seed` | YAML values or overrides | Control training |
-| `machine.batch_size`, `machine.use_gpu_loader` | YAML values or overrides | Control loading and memory use |
-
-For example, run the coordinate-only RadialShellCNN on the default dataset:
-
-```bash
-uv run -m src.scripts.train model=radialCNN
-```
-
-### Model presets in `configs/model/`
-
-Use the YAML filename (without `.yaml`) as the `model` override. `UP`, `TP`,
-and `TU` stand for unthresholded probabilistic, thresholded probabilistic, and
-thresholded uniform data.
-
-| Model family | Validation-accuracy presets | Validation-loss presets |
-|---|---|---|
-| Spectral | `best_spectral_UP`, `best_spectral_TP`, `best_spectral_TU` | `best_spectral_UP_opt_val_loss` |
-| RadialShellCNN | `best_radialCNN_UP`, `best_radialCNN_TP`, `best_radialCNN_TU` | `best_radialCNN_UP_opt_val_loss`, `best_radialCNN_TP_opt_val_loss`, `best_radialCNN_TU_opt_val_loss` |
-
-`configs/hpo/` defines the search spaces. Unsuffixed presets maximize
-`val_acc`. Presets with `_opt_val_loss` minimize validation cross-entropy.
+Run `bash src/scripts/run_all_trainings.sh` to train radial and spectral queues
+concurrently, then export predictions after both finish.
 
 ## Ensembles
 
@@ -102,7 +69,7 @@ prior-correction parameter using validation data:
 
 ```bash
 uv run -m src.models.e3nn.ensemble \
-  model=spectral \
+  model=spectral_UP \
   +arch=spectral \
   +select=acc \
   '+runs=[run_directory_1,run_directory_2]'
@@ -113,18 +80,17 @@ accuracy constraint.
 
 ## Export predictions
 
-For finalized HPO checkpoint directories containing a `final-epoch=*.ckpt`,
-export per-sample test predictions:
+Export predictions from `checkpoints/` directories named like
+`radialCNN_TP` or `spectral_UP_10000pts`, each containing one
+`final-epoch=*.ckpt`:
 
 ```bash
 uv run -m src.scripts.evaluate_checkpoints
 ```
 
-The script writes one CSV per checkpoint to `checkpoint_predictions/`. Each
-CSV contains the sample identifier, true and predicted classes,
-predicted-class probability, and 1-based rank of the true class. Override the
-checkpoint, data, or output folders with `--checkpoints-dir`, `--data-root`,
-and `--output-dir`.
+The script writes CSVs to `results/checkpoint_predictions/`, named after the
+checkpoint directory. Override the checkpoint, data, or output folders with
+`--checkpoints-dir`, `--data-root`, and `--output-dir`.
 
 ## Prediction analysis
 

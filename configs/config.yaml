@@ -1,5 +1,5 @@
 defaults:
-  - model: best_spectral_UP_grouped
+  - model: spectral_UP
   - machine: hpc
   - _self_
 
