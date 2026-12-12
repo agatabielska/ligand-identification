@@ -1,0 +1,23 @@
+{
+  "prediction_file": "spectral_TP.csv",
+  "sample_count": 12448,
+  "class_count": 79,
+  "correct_count": 9058,
+  "incorrect_count": 3390,
+  "accuracy": 0.7276670951156813,
+  "macro_precision": 0.5481754007830045,
+  "macro_recall": 0.45566500801198456,
+  "macro_f1": 0.472893959011644,
+  "mean_confidence": 0.7464190730603608,
+  "mean_confidence_when_correct": 0.8272075965584351,
+  "mean_confidence_when_wrong": 0.5305540447873351,
+  "expected_calibration_error_10_bins": 0.019016709199634888,
+  "mean_true_class_rank": 2.0678823907455013,
+  "median_true_class_rank": 1.0,
+  "true_class_rank_at_most_1": 0.7276670951156813,
+  "true_class_rank_at_most_3": 0.8991805912596401,
+  "true_class_rank_at_most_5": 0.9431233933161953,
+  "true_class_rank_at_most_10": 0.9764620822622108,
+  "most_common_predicted_class": "NAG",
+  "most_common_true_class": "NAG"
+}
