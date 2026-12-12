@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import hydra
@@ -110,6 +111,12 @@ TRAINING_BUILDERS = {
     "radialCNN": build_radialCNN_training,
 }
 
+DATASET_KEYS = {
+    "thresholded_transform_probabilistic": "TP",
+    "thresholded_transform_uniform": "TU",
+    "unthresholded_transform_probabilistic": "UP",
+}
+
 
 def _configure_train_val_optimizers(model):
     optimizer = torch.optim.AdamW(
@@ -125,6 +132,19 @@ def _configure_train_val_optimizers(model):
         "optimizer": optimizer,
         "lr_scheduler": {"scheduler": scheduler, "monitor": "train_loss"},
     }
+
+
+def _checkpoint_run_name(cfg: DictConfig) -> str:
+    name = Path(cfg.paths.data_dir).name
+    pattern = rf"({'|'.join(map(re.escape, DATASET_KEYS))})(?:_(\d+)pts)?"
+    match = re.fullmatch(pattern, name)
+    if not match:
+        raise ValueError(f"Unsupported dataset directory: {name!r}; expected TP/TU/UP.")
+    points = int(cfg.data.max_points)
+    if int(match[2] or 2000) != points:
+        raise ValueError(f"Dataset directory point count conflicts with data.max_points={points}.")
+    suffix = f"_{points}pts" if points != 2000 else ""
+    return f"{cfg.model.type}_{DATASET_KEYS[match[1]]}{suffix}"
 
 
 def run_training(cfg: DictConfig):
@@ -143,7 +163,8 @@ def run_training(cfg: DictConfig):
     if cfg.wandb.run_name is not None:
         logger_kwargs["name"] = cfg.wandb.run_name
     logger = WandbLogger(**logger_kwargs)
-    checkpoint_dir = Path(cfg.paths.model_checkpoint) / logger.experiment.name
+    checkpoint_name = _checkpoint_run_name(cfg)
+    checkpoint_dir = Path(cfg.paths.model_checkpoint) / checkpoint_name
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     callbacks = [LearningRateMonitor(logging_interval="step")]
     if use_train_val:
@@ -151,7 +172,7 @@ def run_training(cfg: DictConfig):
             0,
             ModelCheckpoint(
                 dirpath=str(checkpoint_dir),
-                filename="model-{epoch:02d}",
+                filename="final-epoch={epoch:02d}",
                 save_top_k=1,
                 save_last=True,
             ),
@@ -163,8 +184,8 @@ def run_training(cfg: DictConfig):
                 monitor=early_stopping.monitor,
                 mode=early_stopping.mode,
                 dirpath=str(checkpoint_dir),
-                filename="model-{epoch:02d}-{val_loss:.2f}",
-                save_top_k=3,
+                filename="final-epoch={epoch:02d}",
+                save_top_k=1,
                 save_last=True,
             ),
             EarlyStopping(

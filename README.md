@@ -97,10 +97,10 @@ checkpoint directory. Override the checkpoint, data, or output folders with
 Analyze all prediction CSVs and write a separate report folder for each:
 
 ```bash
-uv run python prediction_analysis/analyze_checkpoint_predictions.py
+uv run python results/prediction_analysis/analyze_checkpoint_predictions.py
 ```
 
-Reports are saved under `prediction_analysis/results/` and include accuracy
+Reports are saved under `results/prediction_analysis/results/` and include accuracy
 and mean true-class rank alongside class performance, confusions, and
 confidence. These metrics can favor different runs; lower mean rank is better.
 Use repeated `--csv <filename>` options to select inputs.

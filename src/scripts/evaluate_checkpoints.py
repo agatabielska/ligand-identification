@@ -1,7 +1,7 @@
-"""Export per-sample test predictions for the finalized HPO checkpoints.
+"""Export per-sample test predictions for named Lightning checkpoints.
 
-Run with ``uv run -m src.scripts.evaluate_checkpoints`` after all checkpoint
-directories contain their ``final-epoch=*.ckpt`` file.
+Run with ``uv run -m src.scripts.evaluate_checkpoints`` after compatible
+checkpoint directories contain one ``final-epoch=*.ckpt`` file.
 """
 
 import argparse
@@ -29,13 +29,13 @@ from src.pipeline.global_statistics import complete_input_statistics
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = ROOT / "configs"
 CHECKPOINT_PATTERN = re.compile(
-    r"^final-hpo-(?P<model>radialCNN|spectral)-(?P<data>TP|TU|UP)"
-    r"(?:-min_val_loss(?:_grouped)?)?$"
+    r"^(?P<model>radialCNN|spectral)_(?P<data>TP|TU|UP)"
+    r"(?:_(?P<points>\d+)pts)?$"
 )
 DATASETS = {
-    "TP": "thresholded_transform_probabilistic_2000pts",
-    "TU": "thresholded_transform_uniform_2000pts",
-    "UP": "unthresholded_transform_probabilistic_2000pts",
+    "TP": "thresholded_transform_probabilistic",
+    "TU": "thresholded_transform_uniform",
+    "UP": "unthresholded_transform_probabilistic",
 }
 MODEL_CLASSES = {
     "radialCNN": RadialShellCNN1d,
@@ -55,7 +55,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoints-dir", type=Path, default=ROOT / "checkpoints")
     parser.add_argument("--data-root", type=Path, default=ROOT / "data")
     parser.add_argument(
-        "--output-dir", type=Path, default=ROOT / "checkpoint_predictions"
+        "--output-dir", type=Path, default=ROOT / "results" / "checkpoint_predictions"
     )
     return parser.parse_args()
 
@@ -66,16 +66,33 @@ def checkpoint_jobs(checkpoints_dir: Path):
         raise FileNotFoundError(f"No checkpoint directories found in {checkpoints_dir}")
 
     jobs = []
+    checkpoint_names = set()
     for directory in directories:
         match = CHECKPOINT_PATTERN.fullmatch(directory.name)
         if match is None:
-            raise ValueError(f"Unrecognized checkpoint directory: {directory}")
+            continue
+        point_count = int(match.groupdict().get("points") or 2000)
+        model_type, dataset_key = match.group("model"), match.group("data")
+        checkpoint_name = f"{model_type}_{dataset_key}"
+        if point_count != 2000:
+            checkpoint_name += f"_{point_count}pts"
         checkpoints = sorted(directory.glob("final-epoch=*.ckpt"))
+        if not checkpoints:
+            continue
         if len(checkpoints) != 1:
             raise FileNotFoundError(
                 f"Expected exactly one final-epoch=*.ckpt in {directory}, found {len(checkpoints)}"
             )
-        jobs.append((directory.name, match.group("model"), match.group("data"), checkpoints[0]))
+        if checkpoint_name in checkpoint_names:
+            raise ValueError(f"Multiple checkpoint directories map to {checkpoint_name}")
+        checkpoint_names.add(checkpoint_name)
+        jobs.append(
+            (checkpoint_name, model_type, dataset_key, point_count, checkpoints[0])
+        )
+    if not jobs:
+        raise FileNotFoundError(
+            f"No compatible checkpoint directories found in {checkpoints_dir}"
+        )
     return jobs
 
 
@@ -192,17 +209,19 @@ def evaluate_checkpoint(
     checkpoint_name: str,
     model_type: str,
     dataset_key: str,
+    point_count: int,
     checkpoint_path: Path,
     args: argparse.Namespace,
     device: torch.device,
 ) -> None:
-    data_dir = args.data_root / DATASETS[dataset_key]
+    data_dir = args.data_root / f"{DATASETS[dataset_key]}_{point_count}pts"
     with hydra.initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
         cfg = hydra.compose(
             config_name="config",
             overrides=[
-                f"model={model_type}",
+                f"model={model_type}_{dataset_key}",
                 f"paths.data_dir={data_dir}",
+                f"data.max_points={point_count}",
                 "machine.cache_dataset=false",
                 "machine.num_workers=0",
                 "machine.use_gpu_loader=false",
@@ -232,11 +251,12 @@ def main() -> None:
     jobs = checkpoint_jobs(args.checkpoints_dir)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    for checkpoint_name, model_type, dataset_key, checkpoint_path in jobs:
+    for checkpoint_name, model_type, dataset_key, point_count, checkpoint_path in jobs:
         evaluate_checkpoint(
             checkpoint_name,
             model_type,
             dataset_key,
+            point_count,
             checkpoint_path,
             args,
             device,
