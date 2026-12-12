@@ -17,7 +17,7 @@ train:
     monitor: val_loss
 
 paths:
-  data_dir: data/unthresholded_transform_probabilistic
+  data_dir: data/unthresholded_transform_probabilistic_2000pts
   model_checkpoint: checkpoints/
 
 wandb:
