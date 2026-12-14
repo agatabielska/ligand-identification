@@ -1,9 +1,11 @@
-project: ligans-hpo-opt-loss
+project: minkloc-grouped-loss-minimized
 entity: agata-bielska
 seed: 42
 trials: 50
 trial_epochs: 10
-final_epochs: 15
+# Final training on train+val uses the exact best_epochs found in the best HPO trial
+# (matching the ensemble pipeline). Set an integer here or pass --final-epochs only to override.
+final_epochs: null
 objective: loss
 accum_iter: 1
 device: cuda
