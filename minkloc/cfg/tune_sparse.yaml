@@ -1,9 +1,11 @@
-project: ligans-hpo-opt-loss
+project: minkloc-grouped-loss-minimized-smoothing
 entity: agata-bielska
 seed: 42
 trials: 50
 trial_epochs: 10
-final_epochs: 15
+# Final training on train+val uses the exact best_epochs found in the best HPO trial
+# (matching the ensemble pipeline). Set an integer here or pass --final-epochs only to override.
+final_epochs: null
 objective: loss
 accum_iter: 1
 device: cuda
@@ -24,6 +26,12 @@ search:
     type: log_uniform
     min: 0.0000001
     max: 0.001
+  # Training loss uses CrossEntropyLoss(label_smoothing=...) in [0.0, 0.15];
+  # validation and test loss always stay pure unweighted CE (label_smoothing=0.0).
+  label_smoothing:
+    type: uniform
+    min: 0.0
+    max: 0.15
   batch_size:
     type: choice
     values: [16, 32, 64, 128]

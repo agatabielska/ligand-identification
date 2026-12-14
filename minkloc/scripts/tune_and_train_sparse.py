@@ -10,7 +10,7 @@ import sys
 import traceback
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 import MinkowskiEngine as ME
 import numpy as np
@@ -35,6 +35,7 @@ NETWORK_HPARAMETERS = {
     "feature_size",
     "block",
     "pooling",
+    "output_dim",
 }
 
 
@@ -164,7 +165,7 @@ def train(
     trial=None,
     objective_metric: str = "loss",
     progress_label: str = "training",
-) -> Dict[str, float]:
+) -> Dict[str, object]:
     train_loader = loader(train_data, config, shuffle=True, seed=seed)
     validation_loader = (
         loader(validation_data, config, shuffle=False, seed=seed)
@@ -184,17 +185,30 @@ def train(
         weight_decay=float(config["weight_decay"]),
     )
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=12, gamma=0.1)
-    criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
+    label_smoothing = float(config.get("label_smoothing", 0.0))
+    train_criterion = torch.nn.CrossEntropyLoss(
+        ignore_index=-1,
+        label_smoothing=label_smoothing,
+    )
+    # Validation and test loss always use pure unweighted CE (NLL, label_smoothing=0.0)
+    # so trials with different label smoothing values are strictly comparable.
+    eval_criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
     log.log_config(
         run=run,
         model=model,
-        criterion=criterion,
+        criterion=train_criterion,
         optimizer=optimizer,
         dataset=train_data,
     )
-    best_loss = math.inf
-    best_accuracy = 0.0
     best_objective = math.inf if objective_metric == "loss" else -math.inf
+    best_epoch: Optional[int] = None
+    best_metrics: Dict[str, float] = {
+        "loss": math.inf,
+        "accuracy": 0.0,
+        "brier_score": math.inf,
+        "mean_rank": math.inf,
+    }
+    epoch_lrs: List[float] = []
     stale_epochs = 0
 
     epoch_progress = tqdm(
@@ -204,6 +218,8 @@ def train(
         leave=False,
     )
     for epoch in epoch_progress:
+        current_lr = float(optimizer.param_groups[0]["lr"])
+        epoch_lrs.append(current_lr)
         model.train()
         optimizer.zero_grad(set_to_none=True)
         train_loss_total = 0.0
@@ -221,7 +237,7 @@ def train(
             batch = ME.SparseTensor(features, coords, device=device)
             target = labels.long().to(device)
             logits = model(batch)
-            batch_loss = criterion(logits, target)
+            batch_loss = train_criterion(logits, target)
             loss = batch_loss / int(config["accum_iter"])
             loss.backward()
             train_loss_total += batch_loss.item() * target.numel()
@@ -257,20 +273,42 @@ def train(
             {
                 "train/loss": train_loss,
                 "train/epoch": epoch,
-                "learning_rate": optimizer.param_groups[0]["lr"],
+                "learning_rate": current_lr,
             }
         )
-        metrics = {"epoch": epoch, "learning_rate": optimizer.param_groups[0]["lr"]}
         if validation_loader is not None:
             validation_loss, validation_accuracy, predictions, targets = evaluate(
-                model, validation_loader, criterion, device
+                model, validation_loader, eval_criterion, device
             )
-            metrics.update({"validation/loss": validation_loss})
-            best_loss = min(best_loss, validation_loss)
-            best_accuracy = max(best_accuracy, validation_accuracy)
+            validation_train_loss = train_criterion(predictions, targets.long()).item()
+            val_epoch_metrics = log.log_epoch(
+                run,
+                preds=predictions,
+                target=targets,
+                epoch=epoch,
+                prefix="validation",
+                update_summary=False,
+            )
+            validation_brier_score = val_epoch_metrics["validation/brier_score"]
+            validation_mean_rank = val_epoch_metrics["validation/mean_rank"]
+            run.log(
+                {
+                    "validation/loss": validation_loss,
+                    "validation/train_loss": validation_train_loss,
+                    "validation/epoch": epoch,
+                    "epoch": epoch,
+                    "learning_rate": current_lr,
+                }
+            )
             objective_value = (
                 validation_loss if objective_metric == "loss" else validation_accuracy
             )
+            if not math.isfinite(objective_value):
+                if trial is not None:
+                    raise optuna.TrialPruned(
+                        f"Non-finite validation {objective_metric} at epoch {epoch}"
+                    )
+                break
             improved = (
                 objective_value < best_objective
                 if objective_metric == "loss"
@@ -278,37 +316,62 @@ def train(
             )
             if improved:
                 best_objective = objective_value
+                best_epoch = epoch + 1
+                best_metrics = {
+                    "loss": validation_loss,
+                    "accuracy": validation_accuracy,
+                    "brier_score": validation_brier_score,
+                    "mean_rank": validation_mean_rank,
+                }
                 stale_epochs = 0
                 torch.save(model.state_dict(), checkpoint)
+                run.summary.update(
+                    {
+                        **val_epoch_metrics,
+                        "validation/loss": validation_loss,
+                        "validation/train_loss": validation_train_loss,
+                    }
+                )
             else:
                 stale_epochs += 1
-                if stale_epochs >= int(config["patience"]):
-                    break
-            log.log_epoch(
-                run,
-                preds=predictions,
-                target=targets,
-                epoch=epoch,
-                prefix="validation",
-            )
-            run.log(
-                {
-                    "validation/loss": validation_loss,
-                    "validation/epoch": epoch,
-                }
+
+            epoch_progress.set_postfix(
+                validation_loss=f"{validation_loss:.4f}",
+                validation_accuracy=f"{validation_accuracy:.4f}",
+                validation_brier=f"{validation_brier_score:.4f}",
             )
             if trial is not None:
                 trial.report(objective_value, epoch)
                 if trial.should_prune():
                     raise optuna.TrialPruned()
-            epoch_progress.set_postfix(
-                validation_loss=f"{validation_loss:.4f}",
-                validation_accuracy=f"{validation_accuracy:.4f}",
-            )
+            if stale_epochs >= int(config["patience"]):
+                break
         else:
             torch.save(model.state_dict(), checkpoint)
-        run.log(metrics)
-    return {"best_validation_loss": best_loss, "best_validation_accuracy": best_accuracy}
+            run.log({"epoch": epoch, "learning_rate": current_lr})
+
+    if validation_loader is not None:
+        if best_epoch is None:
+            raise RuntimeError(
+                f"Training did not record a finite validation {objective_metric} for any epoch."
+            )
+        lr_history = epoch_lrs[:best_epoch]
+        summary_metrics = {
+            "best_epochs": best_epoch,
+            "best_validation_loss": best_metrics["loss"],
+            "best_validation_accuracy": best_metrics["accuracy"],
+            "best_validation_brier_score": best_metrics["brier_score"],
+            "best_validation_mean_rank": best_metrics["mean_rank"],
+            "lr_history": lr_history,
+        }
+        run.summary.update(
+            {k: v for k, v in summary_metrics.items() if k != "lr_history"}
+        )
+        return summary_metrics
+    return {
+        "final_epochs": epochs,
+        "lr_history": epoch_lrs,
+    }
 
 
 def suggest_parameters(
@@ -331,16 +394,113 @@ def suggest_parameters(
                 float(spec["max"]),
                 log=True,
             )
+        elif spec["type"] == "uniform":
+            result[name] = trial.suggest_float(
+                name,
+                float(spec["min"]),
+                float(spec["max"]),
+            )
+        elif spec["type"] == "float":
+            low = float(spec["low"] if "low" in spec else spec["min"])
+            high = float(spec["high"] if "high" in spec else spec["max"])
+            result[name] = trial.suggest_float(
+                name,
+                low,
+                high,
+                log=bool(spec.get("log", False)),
+            )
         else:
             raise ValueError(f"Unsupported search type for {name}: {spec['type']}")
     return result
 
 
-def dataset_config(base: Mapping[str, object], params: Mapping[str, object]) -> Dict[str, object]:
+def dataset_config(
+    base: Mapping[str, object],
+    params: Mapping[str, object],
+    num_classes: Optional[int] = None,
+) -> Dict[str, object]:
     config = dict(base)
     config.update(params)
     config["model"] = "MinkLoc3D"
+    if num_classes is not None:
+        config["output_dim"] = int(num_classes)
     return config
+
+
+def _best_trial_epochs(
+    trial: optuna.trial.FrozenTrial,
+    direction: str,
+) -> int:
+    stored_epochs = trial.user_attrs.get("best_epochs")
+    if stored_epochs is not None:
+        if int(stored_epochs) < 1:
+            raise ValueError(
+                f"Trial {trial.number} has invalid best_epochs={stored_epochs}."
+            )
+        return int(stored_epochs)
+
+    intermediate_values = trial.intermediate_values
+    if not intermediate_values:
+        raise ValueError(
+            f"Best trial {trial.number} has no best_epochs or per-epoch validation values "
+            "in the study DB; rerun tuning or pass --final-epochs."
+        )
+    best_step, _ = (
+        min(intermediate_values.items(), key=lambda item: item[1])
+        if direction == "minimize"
+        else max(intermediate_values.items(), key=lambda item: item[1])
+    )
+    return int(best_step) + 1
+
+
+def _resolve_final_epochs(
+    best: Mapping[str, object],
+    base_config: Mapping[str, object],
+    output_dir: Path,
+    objective_metric: str,
+    explicit_final_epochs: Optional[int] = None,
+) -> int:
+    if explicit_final_epochs is not None:
+        if int(explicit_final_epochs) < 1:
+            raise ValueError(f"--final-epochs must be >= 1, got {explicit_final_epochs}.")
+        return int(explicit_final_epochs)
+
+    configured_final = base_config.get("final_epochs")
+    if configured_final is not None:
+        if int(configured_final) < 1:
+            raise ValueError(f"final_epochs must be >= 1, got {configured_final}.")
+        return int(configured_final)
+
+    stored_best_epochs = best.get("best_epochs")
+    if stored_best_epochs is not None:
+        if int(stored_best_epochs) < 1:
+            raise ValueError(f"Invalid best_epochs={stored_best_epochs} in best parameters.")
+        return int(stored_best_epochs)
+
+    db_path = (output_dir / "optuna.db").resolve()
+    study_name = best.get("study_name")
+    if db_path.is_file() and study_name:
+        study = optuna.load_study(
+            study_name=str(study_name),
+            storage=f"sqlite:///{db_path}",
+        )
+        direction = "minimize" if objective_metric == "loss" else "maximize"
+        trial_number = best.get("trial")
+        target_trial = None
+        if trial_number is not None:
+            for trial in study.trials:
+                if trial.number == int(trial_number):
+                    target_trial = trial
+                    break
+        if target_trial is None:
+            target_trial = study.best_trial
+        return _best_trial_epochs(target_trial, direction)
+
+    raise ValueError(
+        "Could not determine exact best_epochs for final training: neither best_epochs "
+        "in best_parameters.json nor study history in optuna.db was found. "
+        "Rerun --stage tune or pass --final-epochs explicitly."
+    )
 
 
 def log_checkpoint_artifact(run, checkpoint: Path, dataset_name: str, stage: str) -> None:
@@ -364,15 +524,17 @@ def run_tuning(
 ):
     dataset_path = resolve_path(dataset["path"])
     labels = class_mapping(dataset_path)
+    num_classes = len(labels)
     train_data = load_split(dataset_path, "train", labels)
     validation_data = load_split(dataset_path, "val", labels)
     storage = f"sqlite:///{(output_dir / 'optuna.db').resolve()}"
     study_name = f"hpo-{dataset['name']}-{objective_metric}"
+    direction = "minimize" if objective_metric == "loss" else "maximize"
     study = optuna.create_study(
         study_name=study_name,
         storage=storage,
         load_if_exists=True,
-        direction="minimize" if objective_metric == "loss" else "maximize",
+        direction=direction,
         sampler=optuna.samplers.TPESampler(seed=int(base_config["seed"])),
         pruner=optuna.pruners.MedianPruner(n_startup_trials=2),
     )
@@ -381,7 +543,9 @@ def run_tuning(
         params = suggest_parameters(trial, base_config["search"])
         run = None
         trial_config = dataset_config(
-            {**base_config, "num_workers": base_config["num_workers"]}, params
+            {**base_config, "num_workers": base_config["num_workers"]},
+            params,
+            num_classes=num_classes,
         )
         checkpoint = output_dir / dataset["name"] / f"trial-{trial.number:03d}.pt"
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
@@ -397,6 +561,7 @@ def run_tuning(
                     "dataset": dataset["name"],
                     "split": "train-val",
                     "objective": objective_metric,
+                    "output_dim": num_classes,
                     **params,
                 },
                 settings=wandb.Settings(init_timeout=180),
@@ -420,12 +585,22 @@ def run_tuning(
                 progress_label=f"trial {trial.number} training",
             )
             log_checkpoint_artifact(run, checkpoint, dataset["name"], "hpo")
-            run.summary.update(metrics)
-            trial.set_user_attr("best_validation_loss", metrics["best_validation_loss"])
-            trial.set_user_attr("best_validation_accuracy", metrics["best_validation_accuracy"])
-            return metrics[
-                f"best_validation_{objective_metric}"
-            ]
+            run.summary.update(
+                {k: v for k, v in metrics.items() if k != "lr_history"}
+            )
+            trial.set_user_attr("best_epochs", int(metrics["best_epochs"]))
+            trial.set_user_attr("best_validation_loss", float(metrics["best_validation_loss"]))
+            trial.set_user_attr("best_validation_accuracy", float(metrics["best_validation_accuracy"]))
+            trial.set_user_attr(
+                "best_validation_brier_score",
+                float(metrics["best_validation_brier_score"]),
+            )
+            trial.set_user_attr(
+                "best_validation_mean_rank",
+                float(metrics["best_validation_mean_rank"]),
+            )
+            trial.set_user_attr("lr_history", list(metrics["lr_history"]))
+            return float(metrics[f"best_validation_{objective_metric}"])
         except optuna.TrialPruned:
             if run is not None:
                 run.summary["pruned"] = True
@@ -499,14 +674,24 @@ def run_tuning(
         )
     best_trial = study.best_trial
     best_params = suggest_parameters_from_trial(best_trial, base_config["search"])
+    best_epochs = _best_trial_epochs(best_trial, direction)
     return {
         **best_params,
+        "output_dim": num_classes,
+        "best_epochs": best_epochs,
         "best_validation_loss": best_trial.user_attrs.get(
             "best_validation_loss", float("nan")
         ),
         "best_validation_accuracy": best_trial.user_attrs.get(
             "best_validation_accuracy", float("nan")
         ),
+        "best_validation_brier_score": best_trial.user_attrs.get(
+            "best_validation_brier_score", float("nan")
+        ),
+        "best_validation_mean_rank": best_trial.user_attrs.get(
+            "best_validation_mean_rank", float("nan")
+        ),
+        "lr_history": best_trial.user_attrs.get("lr_history"),
         "objective_metric": objective_metric,
         "objective_value": best_trial.value,
         "trial": best_trial.number,
@@ -543,23 +728,63 @@ def suggest_parameters_from_trial(
         if spec["type"] == "choice":
             values = list(spec["values"])
             if values and isinstance(values[0], list):
-                params[name] = values[trial.params[f"{name}_index"]]
+                key = f"{name}_index"
+                if key in trial.params:
+                    params[name] = values[trial.params[key]]
+                elif "default" in spec:
+                    params[name] = spec["default"]
+                else:
+                    raise KeyError(key)
             else:
-                params[name] = trial.params[name]
+                if name in trial.params:
+                    params[name] = trial.params[name]
+                elif "default" in spec:
+                    params[name] = spec["default"]
+                else:
+                    raise KeyError(name)
         else:
-            params[name] = trial.params[name]
+            if name in trial.params:
+                params[name] = trial.params[name]
+            elif "default" in spec:
+                params[name] = spec["default"]
+            elif name == "label_smoothing":
+                params[name] = 0.0
+            else:
+                raise KeyError(name)
     return params
 
 
-def run_final(dataset, base_config, best, output_dir: Path, project: str, entity: str):
+def run_final(
+    dataset,
+    base_config,
+    best,
+    output_dir: Path,
+    project: str,
+    entity: str,
+    objective_metric: str,
+    explicit_final_epochs: Optional[int] = None,
+):
     dataset_path = resolve_path(dataset["path"])
     labels = class_mapping(dataset_path)
+    num_classes = len(labels)
     train_data = ConcatDataset(
         [load_split(dataset_path, "train", labels), load_split(dataset_path, "val", labels)]
     )
     test_split = "test" if (dataset_path / "test").is_dir() else "holdout"
     test_data = load_split(dataset_path, test_split, labels)
-    config = dataset_config(base_config, best)
+    final_epochs = _resolve_final_epochs(
+        best,
+        base_config,
+        output_dir,
+        objective_metric,
+        explicit_final_epochs=explicit_final_epochs,
+    )
+    config = dataset_config(base_config, best, num_classes=num_classes)
+    label_smoothing = float(config.get("label_smoothing", 0.0))
+    print(
+        f"Final training for {dataset['name']} on train+val for EXACTLY {final_epochs} epoch(s) "
+        f"(label_smoothing={label_smoothing:.4f}, output_dim={num_classes})"
+    )
     run = wandb.init(
         project=project,
         entity=entity or None,
@@ -567,48 +792,67 @@ def run_final(dataset, base_config, best, output_dir: Path, project: str, entity
         group=f"final-{dataset['name']}",
         job_type="final-training",
         tags=["final", dataset["name"]],
-        config={"dataset": dataset["name"], "split": f"train+val-{test_split}", **best},
+        config={
+            "dataset": dataset["name"],
+            "split": f"train+val-{test_split}",
+            "final_epochs": final_epochs,
+            "output_dim": num_classes,
+            **best,
+        },
         settings=wandb.Settings(init_timeout=180),
         reinit=True,
     )
     checkpoint = output_dir / dataset["name"] / "final.pt"
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
     device = torch.device(
         "cuda" if torch.cuda.is_available() and base_config["device"] != "cpu" else "cpu"
     )
-    train(
-        train_data,
-        None,
-        config,
-        int(base_config["final_epochs"]),
-        int(base_config["seed"]),
-        device,
-        run,
-        checkpoint,
-        progress_label=f"{dataset['name']} final training",
-    )
-    log_checkpoint_artifact(run, checkpoint, dataset["name"], "final")
-    model = models.create(
-        str(config["model"]),
-        overrides={
-            key: config[key] for key in NETWORK_HPARAMETERS if key in config
-        },
-    ).to(device)
-    model.load_state_dict(torch.load(checkpoint, map_location=device))
-    criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
-    test_loss, test_accuracy, predictions, targets = evaluate(
-        model, loader(test_data, config, shuffle=False, seed=int(base_config["seed"])), criterion, device
-    )
-    run.log({"test/loss": test_loss})
-    log.log_epoch(
-        run,
-        preds=predictions,
-        target=targets,
-        epoch=-1,
-        prefix="test",
-    )
-    run.summary.update({"test_loss": test_loss, "test_accuracy": test_accuracy})
-    run.finish()
-    return {"test_loss": test_loss, "test_accuracy": test_accuracy}
+    try:
+        train(
+            train_data,
+            None,
+            config,
+            final_epochs,
+            int(base_config["seed"]),
+            device,
+            run,
+            checkpoint,
+            progress_label=f"{dataset['name']} final training",
+        )
+        log_checkpoint_artifact(run, checkpoint, dataset["name"], "final")
+        model = models.create(
+            str(config["model"]),
+            overrides={
+                key: config[key] for key in NETWORK_HPARAMETERS if key in config
+            },
+        ).to(device)
+        model.load_state_dict(torch.load(checkpoint, map_location=device))
+        eval_criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
+        test_loss, test_accuracy, predictions, targets = evaluate(
+            model,
+            loader(test_data, config, shuffle=False, seed=int(base_config["seed"])),
+            eval_criterion,
+            device,
+        )
+        test_metrics = log.log_epoch(
+            run,
+            preds=predictions,
+            target=targets,
+            epoch=-1,
+            prefix="test",
+        )
+        run.log({"test/loss": test_loss})
+        final_summary = {
+            "final_epochs": final_epochs,
+            "test_loss": test_loss,
+            "test_accuracy": test_accuracy,
+            "test_brier_score": test_metrics["test/brier_score"],
+            "test_mean_rank": test_metrics["test/mean_rank"],
+        }
+        run.summary.update(final_summary)
+        return final_summary
+    finally:
+        run.finish()
 
 
 def run_test_only(
@@ -622,9 +866,10 @@ def run_test_only(
     """Evaluate an existing final checkpoint on test without retraining."""
     dataset_path = resolve_path(dataset["path"])
     labels = class_mapping(dataset_path)
+    num_classes = len(labels)
     test_split = "test" if (dataset_path / "test").is_dir() else "holdout"
     test_data = load_split(dataset_path, test_split, labels)
-    config = dataset_config(base_config, best)
+    config = dataset_config(base_config, best, num_classes=num_classes)
     checkpoint = output_dir / dataset["name"] / "final.pt"
     if not checkpoint.is_file():
         raise FileNotFoundError(f"Missing final checkpoint: {checkpoint}")
@@ -664,13 +909,16 @@ def run_test_only(
             "dataset": dataset["name"],
             "split": test_split,
             "checkpoint": str(checkpoint),
+            "output_dim": num_classes,
             **{
                 key: best[key]
                 for key in (
                     "lr",
                     "weight_decay",
+                    "label_smoothing",
                     "batch_size",
                     "patience",
+                    "best_epochs",
                     *NETWORK_HPARAMETERS,
                 )
                 if key in best
@@ -679,6 +927,7 @@ def run_test_only(
         settings=wandb.Settings(init_timeout=180),
         reinit=True,
     )
+    log.log_model_params(run, model)
     run.log({"test/loss": test_loss, **test_metrics})
     run.summary.update(
         {
@@ -716,6 +965,12 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         help="Override the HPO output directory, e.g. /app/hpo",
+    )
+    parser.add_argument(
+        "--final-epochs",
+        type=int,
+        default=None,
+        help="Optional manual override for final train+val epochs (defaults to exact best_epochs from best HPO trial)",
     )
     args = parser.parse_args()
     with open(args.config) as config_file:
@@ -819,7 +1074,14 @@ def main() -> None:
             if args.stage in ("final", "all"):
                 for dataset in tqdm(config["datasets"], desc="final datasets", unit="dataset"):
                     final_metrics = run_final(
-                        dataset, config, results[dataset["name"]], output_dir, project, entity
+                        dataset,
+                        config,
+                        results[dataset["name"]],
+                        output_dir,
+                        project,
+                        entity,
+                        objective_metric,
+                        explicit_final_epochs=args.final_epochs,
                     )
                     results[dataset["name"]]["final"] = final_metrics
                 write_json_atomically(results_path, results)

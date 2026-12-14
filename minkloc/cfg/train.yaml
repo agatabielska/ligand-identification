@@ -9,6 +9,7 @@ dataset_max_size: null
 dataset_min_size: null
 device: cuda
 epochs: 50
+label_smoothing: 0.1
 lr: 0.001
 model: MinkLoc3D
 no_workers: 4

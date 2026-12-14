@@ -1,11 +1,53 @@
 import os
+import sys
 from datetime import datetime
+from pathlib import Path
 from typing import Union, List, OrderedDict
 
 import wandb
 import torch
 import torchmetrics
 import yaml
+
+# Reuse the shared root helper when available (falls back cleanly inside minkloc Docker)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if (_REPO_ROOT / "src" / "utils" / "model_stats.py").is_file() and str(_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_REPO_ROOT))
+try:
+    from src.utils.model_stats import log_model_params as _shared_log_model_params
+except Exception:
+    _shared_log_model_params = None
+
+
+def log_model_params(run, model: torch.nn.Module) -> dict:
+    """Log total, trainable, non-trainable parameter counts and size (MB) to W&B."""
+    if _shared_log_model_params is not None:
+        return _shared_log_model_params(run, model)
+
+    seen = set()
+    total = 0
+    trainable = 0
+    total_bytes = 0
+    for param in model.parameters():
+        pid = id(param)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        numel = int(param.numel())
+        total += numel
+        if param.requires_grad:
+            trainable += numel
+        total_bytes += numel * int(param.element_size())
+    stats = {
+        "model/total_params": total,
+        "model/trainable_params": trainable,
+        "model/non_trainable_params": total - trainable,
+        "model/params_mb": round(total_bytes / (1024 * 1024), 4),
+    }
+    if run is not None:
+        run.summary.update(stats)
+        run.config.update(stats, allow_val_change=True)
+    return stats
 
 PROJECT = "ligand-identification"
 ENTITY = "agata-bielska"
@@ -25,8 +67,12 @@ def get_run(tags: Union[List[str], None] = None):
 def compute_metrics(preds: torch.Tensor, target: torch.Tensor) -> dict:
     """Compute classification metrics, including multiclass Brier score."""
     target_idx = target.long().reshape(-1)
+    valid_mask = target_idx >= 0
+    if not torch.all(valid_mask):
+        preds = preds[valid_mask]
+        target_idx = target_idx[valid_mask]
     num_classes = preds.shape[1]
-    probabilities = torch.softmax(preds, dim=1)
+    probabilities = torch.softmax(preds.float(), dim=1)
     one_hot_target = torch.nn.functional.one_hot(
         target_idx, num_classes=num_classes
     ).to(dtype=probabilities.dtype)
@@ -64,7 +110,9 @@ def log_epoch_and_model(
         target: torch.Tensor,
         model_name: str,
         config_file: str = "../cfg/train.yaml",
-) -> None:
+        prefix: str = "eval",
+        update_summary: bool = True,
+) -> dict:
     """Save model checkpoint and log all metrics."""
     with open(config_file) as fp:
         config = yaml.safe_load(fp)
@@ -84,18 +132,25 @@ def log_epoch_and_model(
     run.log_artifact(artifact)
 
     # reuse log_epoch for the actual metric logging
-    log_epoch(run, preds, target, epoch, prefix="eval")
+    metrics = log_epoch(
+        run,
+        preds,
+        target,
+        epoch,
+        prefix=prefix,
+        update_summary=update_summary,
+    )
 
     # local log file
-    metrics = compute_metrics(preds, target)
     os.makedirs("logs", exist_ok=True)
     path = os.path.join("logs", "log.txt")
     if not os.path.isfile(path):
         with open(path, "a") as fp:
-            fp.write("time,epoch," + ",".join(k.split("/")[1] for k in metrics.keys()) + "\n")
+            fp.write("time,epoch," + ",".join(k.split("/", 1)[1] for k in metrics.keys()) + "\n")
     time_str = str(datetime.now()).replace(" ", "-")
     with open(path, "a") as fp:
         fp.write(f"{time_str},{epoch}," + ",".join(str(v) for v in metrics.values()) + "\n")
+    return metrics
 
 
 def log_config(
@@ -120,15 +175,17 @@ def log_config(
         num_labels = len(set(label for _, label in dataset.samples))
 
     run.config.update({
-        "model/class":             type(model).__name__,
-        "model/structure":         str(model),
-        "dataset/instances":       instances,
-        "dataset/labels":          num_labels,
-        "criterion/class":         type(criterion).__name__,
-        "optimizer/class":         type(optimizer).__name__,
-        "optimizer/learning_rate": optimizer.defaults["lr"],
-        "optimizer/weight_decay":  optimizer.defaults["weight_decay"],
+        "model/class":               type(model).__name__,
+        "model/structure":           str(model),
+        "dataset/instances":         instances,
+        "dataset/labels":            num_labels,
+        "criterion/class":           type(criterion).__name__,
+        "criterion/label_smoothing": float(getattr(criterion, "label_smoothing", 0.0)),
+        "optimizer/class":           type(optimizer).__name__,
+        "optimizer/learning_rate":   optimizer.defaults["lr"],
+        "optimizer/weight_decay":    optimizer.defaults["weight_decay"],
     })
+    log_model_params(run, model)
 
 
 def log_train_batch(run, loss: float, epoch: int, batch_idx: int) -> None:
@@ -139,20 +196,21 @@ def log_train_batch(run, loss: float, epoch: int, batch_idx: int) -> None:
         "train/batch": batch_idx,
     })
 
+
 def log_epoch(
         run,
         preds: torch.Tensor,
         target: torch.Tensor,
         epoch: int,
         prefix: str = "eval",
-) -> None:
-    """Log all metrics for a given epoch to wandb."""
+        update_summary: bool = True,
+) -> dict:
+    """Log all metrics for a given epoch to wandb and return the logged metrics."""
     metrics = compute_metrics(preds, target)
     # Optionally remap prefix if different from 'eval'
     if prefix != "eval":
         metrics = {k.replace("eval/", f"{prefix}/", 1): v for k, v in metrics.items()}
-    metrics["epoch"] = epoch
-    run.log(metrics)
-    run.summary.update(
-        {key: value for key, value in metrics.items() if key != "epoch"}
-    )
+    run.log({**metrics, "epoch": epoch})
+    if update_summary:
+        run.summary.update(metrics)
+    return metrics
