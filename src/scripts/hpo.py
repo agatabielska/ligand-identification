@@ -41,6 +41,7 @@ from torch.utils.data import ConcatDataset, DataLoader
 import src.scripts.train as train_module
 from src.pipeline.data_loader import validate_data_dir
 from src.scripts.train import TRAINING_BUILDERS
+from src.utils.model_stats import log_model_params
 from src.utils.set_seed import set_seed
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -290,6 +291,7 @@ def make_objective(args, search: Search, base_overrides: list[str], error_path: 
                     tags=["hpo"],
                     config={**params, "trial": trial.number},
                 )
+                log_model_params(logger.experiment, model)
 
             trainer = pl.Trainer(
                 max_epochs=cfg.train.epochs,
@@ -580,6 +582,7 @@ def run_final(args, search: Search, base_overrides: list[str], output_dir: Path)
             tags=["final"],
             config={**OmegaConf.to_container(cfg, resolve=True), "final_epochs": epochs},
         )
+        log_model_params(logger.experiment, model)
 
     trainer = pl.Trainer(
         max_epochs=epochs,

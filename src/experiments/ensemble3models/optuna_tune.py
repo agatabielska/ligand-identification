@@ -32,6 +32,7 @@ from src.experiments.ensemble3models.train_3_models import (
 from src.models.e3nn.configurable_spectral import ConfigurableSpectralModel
 from src.models.e3nn.ensemble import best_ckpt, load_model
 from src.pipeline.data_loader import build_data, validate_data_dir
+from src.utils.model_stats import log_model_params
 from src.scripts.hpo import merge_loaders
 from src.scripts.train import build_spectral_training
 
@@ -581,6 +582,7 @@ def tune(experiment: DictConfig, args: argparse.Namespace) -> optuna.Study:
                 class_counts=counts,
                 use_validation_scheduler=True,
             )
+            log_model_params(wandb_run, model)
             train_loader.generator.manual_seed(trial_seed)
 
             unfreeze_ep = params["unfreeze_epoch"]
@@ -987,6 +989,7 @@ def retrain_bases(
             },
         )
         try:
+            log_model_params(logger.experiment, model)
             trainer = pl.Trainer(
                 max_epochs=int(schedule["epochs"]),
                 accelerator="auto",
@@ -1113,6 +1116,7 @@ def retrain_head_and_test(
         },
     )
     wandb_run = logger.experiment
+    param_stats = log_model_params(wandb_run, model)
     trainer = pl.Trainer(
         max_epochs=int(params["epochs"]),
         accelerator="auto",
@@ -1153,6 +1157,7 @@ def retrain_head_and_test(
                     "unfreeze_epoch": params["unfreeze_epoch"],
                     "best_params": params,
                     "base_schedules": base_schedules,
+                    "model_params": param_stats,
                     "test_metrics": test_metrics,
                 },
                 indent=2,

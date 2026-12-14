@@ -25,6 +25,7 @@ except ImportError:  # wandb is optional: runs still work, just without logging
     wandb = None
 
 from src.models.e3nn.spectral_net import SpectralNet
+from src.utils.model_stats import log_model_params
 def macro_recall(pred, target, num_classes):
     recalls = []
     for cls in range(num_classes):
@@ -208,6 +209,7 @@ def run_job(spec, seed, data, dev, name="", use_wandb=False, wandb_project=WANDB
                          tags=["big_runs", name], resume="never", reinit=True,
                          config=dict(preset=name, seed=seed, cache=spec["cache"], net=net_kw, train=tc,
                                      n_shells=meta["n_shells"], num_classes=nc, n_glob=len(cols)))
+        log_model_params(run, net)
 
     best, t_train = None, 0.0
     for ep in range(tc["epochs"]):

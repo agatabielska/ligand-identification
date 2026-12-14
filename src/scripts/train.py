@@ -14,6 +14,7 @@ from pytorch_lightning.loggers import WandbLogger
 from src.models.clifford.model import CliffordSteerableNetwork
 from src.models.e3nn.configurable_spectral import ConfigurableSpectralModel
 from src.pipeline.data_loader import build_data, validate_data_dir
+from src.utils.model_stats import log_model_params
 
 
 class BestValTracker(pl.Callback):
@@ -152,6 +153,7 @@ def run_training(cfg: DictConfig, data_loaders=None):
     logger_kwargs["resume"] = "never"
     logger = WandbLogger(**logger_kwargs)
     wandb_run = logger.experiment
+    param_stats = log_model_params(wandb_run, model)
     checkpoint_dir = Path(cfg.paths.model_checkpoint) / (
         str(run_name) if run_name else logger.experiment.name
     )
@@ -232,6 +234,7 @@ def run_training(cfg: DictConfig, data_loaders=None):
             "learning_rate": float(cfg.model.get("learning_rate", 0.0)),
             "weight_decay": float(cfg.model.get("weight_decay", 0.0)),
             "warmup_frac": float(cfg.model.get("warmup_frac", 0.0)),
+            "model_params": param_stats,
         }
         (checkpoint_dir / "train_summary.json").write_text(json.dumps(summary, indent=2))
 

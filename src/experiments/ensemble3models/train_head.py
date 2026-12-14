@@ -30,6 +30,7 @@ from src.utils.experiment_cli import parse_experiment_args
 from src.models.e3nn.configurable_spectral import ConfigurableSpectralModel
 from src.models.e3nn.ensemble import best_ckpt, load_model
 from src.pipeline.data_loader import build_data, validate_data_dir
+from src.utils.model_stats import log_model_params
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -248,6 +249,7 @@ def run_training(experiment_cfg: DictConfig):
         resume="never",
     )
     wandb_run = logger.experiment
+    param_stats = log_model_params(wandb_run, model)
     wandb_run.summary.update(
         {f"zero_head_val_{k}": v for k, v in zero_head_val.items()}
     )
@@ -310,6 +312,7 @@ def run_training(experiment_cfg: DictConfig):
             "best_val_metrics": best_val_metrics,
             "zero_head_val_metrics": zero_head_val,
             "head_params": params,
+            "model_params": param_stats,
             "wandb_run_path": getattr(wandb_run, "path", None),
         }
         (checkpoint_dir / "head_val_summary.json").write_text(json.dumps(summary, indent=2))
