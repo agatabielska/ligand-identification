@@ -39,7 +39,6 @@ class ConfigurableSpectralModel(pl.LightningModule):
         gram: str = "none",
         triples: str = "nonzero",
         bispec_lmax: int = 6,
-        reflection_equivariant: bool = True,
         norm: str = "batch",
         in_bn: bool = False,
         mix_bn: bool = True,
@@ -96,7 +95,6 @@ class ConfigurableSpectralModel(pl.LightningModule):
             norm=norm,
             in_bn=in_bn,
             mix_bn=mix_bn,
-            reflection_equivariant=reflection_equivariant,
         )
 
         d_in = self.net.d_in

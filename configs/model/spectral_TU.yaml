@@ -2,7 +2,6 @@ type: spectral
 epochs: 10
 
 triples: nonzero
-reflection_equivariant: true
 use_globals: all
 
 learning_rate: 0.000877612614934021
