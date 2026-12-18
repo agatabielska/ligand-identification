@@ -12,14 +12,7 @@ from src.models.e3nn.spectral_net import SpectralNet
 from src.utils.metrics import compute_metrics
 
 
-# Indices of the 12 optional scalar features used by the global branch.
-# The groups let the configuration select all, geometry-only, count-only, or no scalars.
-GLOBAL_FEATURE_INDICES = {
-    "none": (),
-    "all": tuple(range(11)),
-    "geom": tuple(range(2, 11)),
-    "count": (0, 1),
-}
+NUM_GLOBAL_FEATURES = 9
 
 
 class ConfigurableSpectralModel(pl.LightningModule):
@@ -35,14 +28,14 @@ class ConfigurableSpectralModel(pl.LightningModule):
         r_max: float = 1.0,
         n_channels: int = 2,
         n_mix: int = 32,
-        pow_mode: str = "triu",
+        pow_mode: str = "diag",
         gram: str = "none",
         triples: str = "nonzero",
         bispec_lmax: int = 6,
         norm: str = "batch",
         in_bn: bool = False,
         mix_bn: bool = True,
-        use_globals: str = "all",
+        use_globals: bool = True,
         glob_dim: int = 64,
         glob_noise: float = 0.0,
         widths: tuple[int, ...] = (512, 256),
@@ -57,10 +50,6 @@ class ConfigurableSpectralModel(pl.LightningModule):
         **_,
     ):
         super().__init__()
-        if use_globals not in GLOBAL_FEATURE_INDICES:
-            raise ValueError(
-                f"use_globals must be one of {tuple(GLOBAL_FEATURE_INDICES)}, got {use_globals!r}"
-            )
         if not widths:
             raise ValueError("widths must contain at least one hidden-layer width")
 
@@ -76,11 +65,10 @@ class ConfigurableSpectralModel(pl.LightningModule):
         self.warmup_frac = warmup_frac
         self.chunk_size = chunk_size
         self.use_globals = use_globals
-        self.global_columns = GLOBAL_FEATURE_INDICES[use_globals]
         self.glob_dim = glob_dim
         self.register_buffer("log_prior", torch.zeros(num_classes))
-        self.register_buffer("global_mean", torch.zeros(12))
-        self.register_buffer("global_std", torch.ones(12))
+        self.register_buffer("global_mean", torch.zeros(NUM_GLOBAL_FEATURES))
+        self.register_buffer("global_std", torch.ones(NUM_GLOBAL_FEATURES))
 
         self.net = SpectralNet(
             n_shells=n_shells,
@@ -98,10 +86,10 @@ class ConfigurableSpectralModel(pl.LightningModule):
         )
 
         d_in = self.net.d_in
-        if self.global_columns:
+        if self.use_globals:
             self.global_branch = nn.Sequential(
-                nn.BatchNorm1d(len(self.global_columns)),
-                nn.Linear(len(self.global_columns), glob_dim),
+                nn.BatchNorm1d(NUM_GLOBAL_FEATURES),
+                nn.Linear(NUM_GLOBAL_FEATURES, glob_dim),
                 nn.GELU(),
             )
             d_in += glob_dim
@@ -172,7 +160,6 @@ class ConfigurableSpectralModel(pl.LightningModule):
         augmented = self._augment(x)
         if self.global_branch is not None:
             global_batch = (global_batch - self.global_mean) / self.global_std
-            global_batch = global_batch[:, self.global_columns]
             if self.glob_noise > 0:
                 global_batch = global_batch + self.glob_noise * torch.randn_like(global_batch)
         logits = self(augmented, global_values=global_batch).float()
@@ -187,7 +174,6 @@ class ConfigurableSpectralModel(pl.LightningModule):
         y = y.view(-1)
         if self.global_branch is not None:
             global_batch = (global_batch - self.global_mean) / self.global_std
-            global_batch = global_batch[:, self.global_columns]
         logits = self(x, global_values=global_batch).float()
         metrics = compute_metrics(logits, y, self.num_classes)
         recall.update(logits.argmax(1), y)

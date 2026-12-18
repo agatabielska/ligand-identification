@@ -10,7 +10,7 @@ all   : tune, then final.
 Usage (from repo root, same as normal training; trailing args are Hydra overrides):
 
     uv run -m src.scripts.hpo --n-trials 40 --stage all --search configs/hpo/spectral.yaml \
-        paths.data_dir=data/unthresholded_transform_probabilistic model=spectral
+        paths.data_dir=data/unthresholded_transform_probabilistic_2000pts model=spectral_UP
 
 The search space (which parameters, which intervals) lives in the --search YAML file.
 
@@ -270,7 +270,7 @@ def make_objective(args, search: Search, base_overrides: list[str], error_path: 
             base_overrides,
             [
                 *params_to_overrides(params, search),
-                f"train.epochs={args.trial_epochs}",
+                "train.use_train_val=false",
                 f"random_seed={args.seed + trial.number}",
             ],
         )
@@ -292,7 +292,7 @@ def make_objective(args, search: Search, base_overrides: list[str], error_path: 
                 )
 
             trainer = pl.Trainer(
-                max_epochs=cfg.train.epochs,
+                max_epochs=args.trial_epochs,
                 callbacks=[
                     EarlyStopping(
                         monitor=args.metric,
@@ -340,8 +340,18 @@ def _create_study(args, output_dir: Path) -> optuna.Study:
         storage=args.storage or f"sqlite:///{(output_dir / 'optuna.db').resolve()}",
         load_if_exists=True,
         direction=args.direction,
-        sampler=optuna.samplers.TPESampler(seed=args.seed),
-        pruner=optuna.pruners.MedianPruner(n_startup_trials=3, n_warmup_steps=10),
+        sampler=optuna.samplers.TPESampler(
+            seed=args.seed,
+            n_startup_trials=20,
+            multivariate=True,
+            group=True,
+        ),
+        # Let late-peaking cosine-LR trials run before pruning.
+        pruner=optuna.pruners.MedianPruner(
+            n_startup_trials=20,
+            n_warmup_steps=18,
+            interval_steps=2,
+        ),
     )
 
 
@@ -531,7 +541,7 @@ def run_final(args, search: Search, base_overrides: list[str], output_dir: Path)
         base_overrides,
         [
             *params_to_overrides(best["params"], search),
-            f"train.epochs={epochs}",
+            "train.use_train_val=false",
             f"random_seed={args.seed}",
         ],
     )

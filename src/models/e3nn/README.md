@@ -87,7 +87,7 @@ The resulting coefficients are mixed by an E3NN linear layer with
 The default invariant settings are:
 
 ```text
-pow_mode     = triu
+pow_mode     = diag
 triples      = nonzero
 bispec_lmax  = 6
 gram         = none
@@ -98,9 +98,9 @@ The classifier uses batch normalization followed by hidden layers
 
 ## Optional scalar features
 
-The model can append 12 rotation-invariant scalar features to the spectral
+The model can append 9 strictly O(3)-invariant scalar features to the spectral
 features. They describe counts, density totals, radii, covariance eigenvalues,
-and bounding-box dimensions.
+and effective point count.
 
 Scalar values are calculated independently for every sample in a tensor batch.
 The batch is only a vectorized execution unit; one sample does not affect
@@ -110,14 +110,13 @@ During training, scalar standardization is fitted once from the complete
 training split. Validation and test samples use the training mean and
 standard deviation.
 
-The available selections are configured with `model.use_globals`:
+`model.use_globals` enables or disables the scalar branch:
 
 ```text
-none   no scalar branch
-count  count and density-total features
-geom   geometry features
-all    all 12 features
+model.use_globals: true
 ```
+
+Set `model.use_globals: false` to disable the scalar branch.
 
 ## Training protocols
 
@@ -128,7 +127,7 @@ the normalized, padded 2,000-point tensor.
 
 Configuration:
 
-[`configs/model/spectral.yaml`](../../../configs/model/spectral.yaml)
+[`configs/model/spectral_UP.yaml`](../../../configs/model/spectral_UP.yaml)
 
 Run:
 
@@ -139,7 +138,7 @@ uv run -m src.scripts.train
 ### Complete-input scalar protocol
 
 The spectral features still use the 2,000-point tensor, but the optional
-12 scalars are calculated from the complete sparse input blob before point
+9 scalars are calculated from the complete sparse input blob before point
 selection. This protocol uses information that is not present in the strict
 2,000-point tensor.
 
@@ -174,7 +173,7 @@ Each split contains one directory per class with sparse `.npz` files.
 Important default settings are in:
 
 - [`configs/config.yaml`](../../../configs/config.yaml)
-- [`configs/model/spectral.yaml`](../../../configs/model/spectral.yaml)
+- [`configs/model/spectral_UP.yaml`](../../../configs/model/spectral_UP.yaml)
 - [`configs/config_global_statistics_e3nn.yaml`](../../../configs/config_global_statistics_e3nn.yaml)
 
 ## Ensembles
@@ -184,7 +183,7 @@ use directories below `checkpoints/` that contain `model-*.ckpt` files:
 
 ```bash
 uv run -m src.models.e3nn.ensemble \
-  model=spectral \
+  model=spectral_UP \
   +arch=spectral \
   +select=acc \
   '+runs=[run_directory_1,run_directory_2]'

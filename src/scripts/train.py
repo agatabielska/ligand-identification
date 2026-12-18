@@ -72,7 +72,7 @@ def build_spectral_training(cfg: DictConfig):
         train_y = torch.cat([batch[1] for batch in train_loader], dim=0)
     model.set_class_counts(torch.bincount(train_y, minlength=model.num_classes))
 
-    # train loader is of form (x, y, global_values), where global_values is a tensor of shape (N, 12)
+    # train loader is of form (x, y, global_values), where global_values is a tensor of shape (N, 9)
     if hasattr(train_loader, "g"):
         global_train = train_loader.g
     else:
