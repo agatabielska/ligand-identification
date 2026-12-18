@@ -1,8 +1,4 @@
-"""SpectralNet: SH coefficients (B, K*C, (lmax+1)^2) -> invariant features (B, d_in).
-
-The classifier head lives in ConfigurableSpectralModel. `norm` is not used here.
-Final config after HPO: gram="density", pow_mode="diag", triples="nonzero",
-n_mix=16, bispec_lmax=6, in_bn=False, mix_bn=True. Other values are kept for ablations."""
+"""Map spherical-harmonic coefficients to invariant features for the classifier head."""
 
 import torch
 import torch.nn as nn
@@ -33,23 +29,21 @@ def is_valid_bispectrum_triple(first: int, second: int, third: int, mode: str) -
 class SpectralNet(nn.Module):
     def __init__(
         self,
-        n_shells: int = 16,
-        lmax: int = 6,
-        r_max: float = 1.0,
-        n_channels: int = 3,
-        n_mix: int = 32,
-        bispec_lmax: int = 6,
-        drop_l0_triples: bool = False,
-        triples: str = "all",
-        pow_mode: str = "diag",
-        gram: str = "density",
-        norm: str = "layer",
-        in_bn: bool = True,
-        mix_bn: bool = True,
+        *,
+        n_shells: int,
+        lmax: int,
+        r_max: float,
+        n_channels: int,
+        n_mix: int,
+        bispec_lmax: int,
+        triples: str,
+        pow_mode: str,
+        gram: str,
+        in_bn: bool,
+        mix_bn: bool,
     ):
         super().__init__()
         assert gram in ("none", "density", "all")
-        assert norm in ("layer", "batch")
         assert triples in ("all", "nonzero", "even") and pow_mode in ("diag", "none")
         K, C = n_shells, n_channels
         self.K, self.C, self.lmax, self.r_max = K, C, lmax, r_max
@@ -72,8 +66,7 @@ class SpectralNet(nn.Module):
             for a in range(self.bl + 1)
             for b in range(a, self.bl + 1)
             for c in range(b, min(a + b, self.bl) + 1)
-            if not (drop_l0_triples and a == 0)
-            and is_valid_bispectrum_triple(a, b, c, triples)
+            if is_valid_bispectrum_triple(a, b, c, triples)
         ]
         D = 2 * self.bl + 1
         w = torch.zeros(len(self.triples), D, D, D)

@@ -491,18 +491,13 @@ def merge_loaders(train_loader, val_loader):
 
 
 def refit_spectral_statistics(model, loader) -> None:
-    """Recompute class counts / global-feature stats on the merged train+val data.
-
-    build_spectral_training computes them on train only. Batches are (x, y, global_values).
-    """
-    if hasattr(loader, "y") and hasattr(loader, "g"):
-        y, g = loader.y.view(-1), loader.g
+    """Recompute global-feature stats on the merged train+val data."""
+    if hasattr(loader, "g"):
+        g = loader.g
     else:
         batches = list(loader)
-        y = torch.cat([b[1].view(-1) for b in batches])
         g = torch.cat([b[2] for b in batches])
 
-    model.set_class_counts(torch.bincount(y, minlength=model.num_classes))
     model.global_mean.copy_(g.mean(0))
     model.global_std.copy_(g.std(0).clamp_min(1e-6))
     

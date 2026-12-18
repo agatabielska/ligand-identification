@@ -21,32 +21,33 @@ class ConfigurableSpectralModel(pl.LightningModule):
     def __init__(
         self,
         num_classes: int,
-        learning_rate: float = 3e-3,
-        weight_decay: float = 5e-2,
-        n_shells: int = 4,
-        lmax: int = 6,
-        r_max: float = 1.0,
-        n_channels: int = 2,
-        n_mix: int = 32,
-        pow_mode: str = "diag",
-        gram: str = "none",
-        triples: str = "nonzero",
-        bispec_lmax: int = 6,
-        norm: str = "batch",
-        in_bn: bool = False,
-        mix_bn: bool = True,
-        use_globals: bool = True,
-        glob_dim: int = 64,
-        glob_noise: float = 0.0,
-        widths: tuple[int, ...] = (512, 256),
-        head_dropout: float = 0.2,
-        feat_dropout: float = 0.0,
-        point_dropout: float = 0.1,
-        density_noise: float = 0.0,
-        clean_probability: float = 0.125,
-        label_smoothing: float = 0.05,
-        warmup_frac: float = 0.03,
-        chunk_size: int = 128,
+        *,
+        learning_rate: float,
+        weight_decay: float,
+        n_shells: int,
+        lmax: int,
+        r_max: float,
+        n_channels: int,
+        n_mix: int,
+        pow_mode: str,
+        gram: str,
+        triples: str,
+        bispec_lmax: int,
+        norm: str,
+        in_bn: bool,
+        mix_bn: bool,
+        use_globals: bool,
+        glob_dim: int,
+        glob_noise: float,
+        widths: tuple[int, ...],
+        head_dropout: float,
+        feat_dropout: float,
+        point_dropout: float,
+        density_noise: float,
+        clean_probability: float,
+        label_smoothing: float,
+        warmup_frac: float,
+        chunk_size: int,
         **_,
     ):
         super().__init__()
@@ -66,7 +67,6 @@ class ConfigurableSpectralModel(pl.LightningModule):
         self.chunk_size = chunk_size
         self.use_globals = use_globals
         self.glob_dim = glob_dim
-        self.register_buffer("log_prior", torch.zeros(num_classes))
         self.register_buffer("global_mean", torch.zeros(NUM_GLOBAL_FEATURES))
         self.register_buffer("global_std", torch.ones(NUM_GLOBAL_FEATURES))
 
@@ -80,7 +80,6 @@ class ConfigurableSpectralModel(pl.LightningModule):
             triples=triples,
             pow_mode=pow_mode,
             gram=gram,
-            norm=norm,
             in_bn=in_bn,
             mix_bn=mix_bn,
         )
@@ -115,10 +114,6 @@ class ConfigurableSpectralModel(pl.LightningModule):
         self.test_recall = torchmetrics.Recall(
             num_classes=num_classes, average="macro", task="multiclass", zero_division=0
         )
-
-    def set_class_counts(self, counts: torch.Tensor):
-        prior = (counts.float() + 1.0) / (counts.sum() + len(counts))
-        self.log_prior.copy_(prior.log().to(self.log_prior.device))
 
     def forward(
         self,
