@@ -88,21 +88,6 @@ model.r_max:
 # ---- discrete model switches ---------------------------------------------
 # Add whatever other options your model supports to `values`.
 
-model.in_bn:
-  type: categorical
-  values: [true, false]
-  enabled: false
-
-model.norm:
-  type: categorical
-  values: [layer, batch]
-  enabled: false
-
-model.pow_mode:
-  type: categorical
-  values: [diag, none]
-  enabled: false
-
 model.gram:
   type: categorical
   values: [none, density]

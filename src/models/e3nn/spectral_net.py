@@ -16,14 +16,12 @@ def slog(f: torch.Tensor) -> torch.Tensor:
     return torch.sign(f) * torch.log1p(f.abs())
 
 
-def is_valid_bispectrum_triple(first: int, second: int, third: int, mode: str) -> bool:
+def is_valid_bispectrum_triple(first: int, second: int, third: int) -> bool:
     """Return whether a degree triple contributes a non-redundant contraction."""
-    odd = (first + second + third) % 2 == 1
-    if mode == "all":
-        return True
-    if mode == "even":
-        return not odd
-    return not (odd and (first == second or second == third))  # "nonzero"
+    return not (
+        (first + second + third) % 2 == 1
+        and (first == second or second == third)
+    )
 
 
 class SpectralNet(nn.Module):
@@ -36,29 +34,23 @@ class SpectralNet(nn.Module):
         n_channels: int,
         n_mix: int,
         bispec_lmax: int,
-        triples: str,
-        pow_mode: str,
         gram: str,
-        in_bn: bool,
-        mix_bn: bool,
     ):
         super().__init__()
         assert gram in ("none", "density", "all")
-        assert triples in ("all", "nonzero", "even") and pow_mode in ("diag", "none")
+        if n_mix <= 0:
+            raise ValueError("n_mix must be > 0")
         K, C = n_shells, n_channels
         self.K, self.C, self.lmax, self.r_max = K, C, lmax, r_max
         self.bl = min(bispec_lmax, lmax)
-        self.gram, self.pow_mode = gram, pow_mode
-        self.m = n_mix if n_mix > 0 else K * C  # channels per degree after the (optional) mix
+        self.gram = gram
+        self.m = n_mix
 
         irreps_in = build_degree_irreps(K * C, 0, lmax)
-        self.in_bn = BatchNorm(irreps_in) if in_bn else nn.Identity()
-        if n_mix > 0:
-            irreps_mix = build_degree_irreps(n_mix, 0, lmax)
-            self.mix = Linear(irreps_in, irreps_mix)
-            self.mix_bn = BatchNorm(irreps_mix) if mix_bn else nn.Identity()
-        else:
-            self.mix, self.mix_bn = nn.Identity(), nn.Identity()
+        self.in_bn = BatchNorm(irreps_in)
+        irreps_mix = build_degree_irreps(n_mix, 0, lmax)
+        self.mix = Linear(irreps_in, irreps_mix)
+        self.mix_bn = BatchNorm(irreps_mix)
 
         # triangle rule, l1 <= l2 <= l3, both parities, then the optional filters
         self.triples = [
@@ -66,7 +58,7 @@ class SpectralNet(nn.Module):
             for a in range(self.bl + 1)
             for b in range(a, self.bl + 1)
             for c in range(b, min(a + b, self.bl) + 1)
-            if is_valid_bispectrum_triple(a, b, c, triples)
+            if is_valid_bispectrum_triple(a, b, c)
         ]
         D = 2 * self.bl + 1
         w = torch.zeros(len(self.triples), D, D, D)
@@ -82,7 +74,7 @@ class SpectralNet(nn.Module):
         L = lmax + 1
         n_tri = self.iu_k.shape[1]
         d_gram = {"none": 0, "density": L * n_tri, "all": C * L * n_tri}[gram]
-        self.d_pow = {"diag": L * self.m, "none": 0}[pow_mode]
+        self.d_pow = L * self.m
         d_bis = len(self.triples) * self.m
         self.d_in = d_gram + self.d_pow + d_bis
 
@@ -135,9 +127,8 @@ class SpectralNet(nn.Module):
             ts.append(h[:, off:off + n].reshape(B, self.m, 2 * l + 1))
             off += n
 
-        if self.pow_mode == "diag":
-            for t in ts:
-                parts.append((t * t).sum(-1))
+        for t in ts:
+            parts.append((t * t).sum(-1))
 
         if self.triples:
             parts += self._bispec(ts)

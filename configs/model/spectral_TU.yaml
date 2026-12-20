@@ -1,7 +1,6 @@
 type: spectral
 epochs: 10
 
-triples: nonzero
 use_globals: true
 
 learning_rate: 0.000877612614934021
@@ -18,9 +17,5 @@ n_shells: 5
 lmax: 9
 bispec_lmax: 7
 r_max: 0.9337627528409032
-in_bn: False
-mix_bn: true
-norm: layer
-pow_mode: diag
 gram: none
 chunk_size: 128

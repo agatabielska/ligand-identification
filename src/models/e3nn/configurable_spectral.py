@@ -29,13 +29,8 @@ class ConfigurableSpectralModel(pl.LightningModule):
         r_max: float,
         n_channels: int,
         n_mix: int,
-        pow_mode: str,
         gram: str,
-        triples: str,
         bispec_lmax: int,
-        norm: str,
-        in_bn: bool,
-        mix_bn: bool,
         use_globals: bool,
         glob_dim: int,
         widths: tuple[int, ...],
@@ -67,11 +62,7 @@ class ConfigurableSpectralModel(pl.LightningModule):
             n_channels=n_channels,
             n_mix=n_mix,
             bispec_lmax=bispec_lmax,
-            triples=triples,
-            pow_mode=pow_mode,
             gram=gram,
-            in_bn=in_bn,
-            mix_bn=mix_bn,
         )
 
         d_in = self.net.d_in
@@ -85,9 +76,7 @@ class ConfigurableSpectralModel(pl.LightningModule):
         else:
             self.global_branch = None
 
-        layers: list[nn.Module] = [
-            nn.LayerNorm(d_in) if norm == "layer" else nn.BatchNorm1d(d_in)
-        ]
+        layers: list[nn.Module] = [nn.BatchNorm1d(d_in)]
         if feat_dropout > 0:
             layers.append(nn.Dropout(feat_dropout))
         previous = d_in
