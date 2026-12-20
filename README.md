@@ -61,22 +61,7 @@ Run `uv run -m src.scripts.train` with a model preset from
 Run `bash src/scripts/run_all_trainings.sh` to train radial and spectral queues
 concurrently, then export predictions after both finish.
 
-## Ensembles
 
-Ensemble compatible spectral checkpoints from run directories under
-`checkpoints/`. The ensemble averages model probabilities and selects its
-prior-correction parameter using validation data:
-
-```bash
-uv run -m src.models.e3nn.ensemble \
-  model=spectral_UP \
-  +arch=spectral \
-  +select=acc \
-  '+runs=[run_directory_1,run_directory_2]'
-```
-
-Use `+select=recall` to select by macro recall subject to the validation
-accuracy constraint.
 
 ## Export predictions
 
@@ -88,9 +73,36 @@ Export predictions from `checkpoints/` directories named like
 uv run -m src.scripts.evaluate_checkpoints
 ```
 
-The script writes CSVs to `results/checkpoint_predictions/`, named after the
-checkpoint directory. Override the checkpoint, data, or output folders with
-`--checkpoints-dir`, `--data-root`, and `--output-dir`.
+The script writes prediction CSVs to `results/checkpoint_predictions/`, named
+after the checkpoint directory. It also writes `<checkpoint-name>.metrics.json`
+for aggregate accuracy, top-10 accuracy, mean true-class rank, macro recall, and
+multiclass Brier score.
+
+For example, to evaluate only the 4k, 10k, or 25k spectral UP checkpoints, keep
+one directory or a separate named directory for each run:
+
+```text
+checkpoints/
+├── spectral_UP_4000pts/final-epoch=epoch=19.ckpt
+├── spectral_UP_10000pts/final-epoch=epoch=19.ckpt
+└── spectral_UP_25000pts/final-epoch=epoch=19.ckpt
+```
+
+Then run:
+
+```bash
+uv run -m src.scripts.evaluate_checkpoints
+```
+
+Use `--checkpoints-dir` to evaluate a different checkpoint folder. Override the
+data or output folders with `--data-root` and `--output-dir`:
+
+```bash
+uv run -m src.scripts.evaluate_checkpoints \
+  --checkpoints-dir checkpoints \
+  --data-root data \
+  --output-dir results/checkpoint_predictions
+```
 
 ## Prediction analysis
 

@@ -10,7 +10,7 @@ from pytorch_lightning.loggers import WandbLogger
 from torch.utils.data import ConcatDataset, DataLoader
 
 from src.models.radialCNN.model import RadialShellCNN1d
-from src.models.e3nn.configurable_spectral import ConfigurableSpectralModel
+from src.models.spectral.model import SphericalSpectralModel
 from src.pipeline.data_loader import build_data, validate_data_dir
 from src.utils.set_seed import set_seed
 
@@ -62,11 +62,11 @@ def build_spectral_training(cfg: DictConfig):
 
     set_seed(cfg.random_seed)
     model_cfg, train_cfg = cfg.model, cfg.train
-    model = ConfigurableSpectralModel(
+    model = SphericalSpectralModel(
         num_classes=int(train_cfg.out_channels),
         **OmegaConf.to_container(model_cfg, resolve=True),
     )
-    
+
     # train loader is of form (x, y, global_values), where global_values is a tensor of shape (N, 9)
     if hasattr(train_loader, "g"):
         global_train = train_loader.g

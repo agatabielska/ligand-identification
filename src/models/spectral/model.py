@@ -1,4 +1,4 @@
-"""The single configurable Lightning model for the retained spectral protocols."""
+"""Lightning model for spherical-spectral ligand classification."""
 
 import math
 
@@ -7,16 +7,16 @@ import torch
 import torch.nn as nn
 import torchmetrics
 
-from src.models.e3nn.features import sh_coefficients
-from src.models.e3nn.spectral_net import SpectralNet
+from src.models.spectral.encoder import SpectralEncoder
+from src.models.spectral.spherical_harmonics import sh_coefficients
 from src.utils.metrics import compute_metrics
 
 
 NUM_GLOBAL_FEATURES = 9
 
 
-class ConfigurableSpectralModel(pl.LightningModule):
-    """Raw point-cloud Lightning model with all spectral choices in its config."""
+class SphericalSpectralModel(pl.LightningModule):
+    """Raw point-cloud Lightning model with spherical-spectral features."""
 
     def __init__(
         self,
@@ -55,7 +55,7 @@ class ConfigurableSpectralModel(pl.LightningModule):
         self.register_buffer("global_mean", torch.zeros(NUM_GLOBAL_FEATURES))
         self.register_buffer("global_std", torch.ones(NUM_GLOBAL_FEATURES))
 
-        self.net = SpectralNet(
+        self.encoder = SpectralEncoder(
             n_shells=n_shells,
             lmax=lmax,
             r_max=r_max,
@@ -65,7 +65,7 @@ class ConfigurableSpectralModel(pl.LightningModule):
             gram=gram,
         )
 
-        d_in = self.net.d_in
+        d_in = self.encoder.out_dim
         if use_globals:
             self.global_branch = nn.Sequential(
                 nn.BatchNorm1d(NUM_GLOBAL_FEATURES),
@@ -97,29 +97,29 @@ class ConfigurableSpectralModel(pl.LightningModule):
     def forward(
         self,
         x: torch.Tensor,
-        global_values: torch.Tensor | None = None,
+        global_features: torch.Tensor | None = None,
     ):
         with torch.autocast(device_type=x.device.type, enabled=False):
             coefficients = sh_coefficients(
                 x.float(),
-                lmax=self.net.lmax,
-                n_shells=self.net.K,
-                r_max=self.net.r_max,
-                n_channels=self.net.C,
+                lmax=self.encoder.lmax,
+                n_shells=self.encoder.n_shells,
+                r_max=self.encoder.r_max,
+                n_channels=self.encoder.n_channels,
                 chunk=self.chunk_size,
             )
-            features = self.net(coefficients)
+            features = self.encoder(coefficients)
             if self.global_branch is not None:
-                globals_ = self.global_branch(global_values)
-                features = torch.cat([features, globals_], dim=-1)
+                global_features = self.global_branch(global_features)
+                features = torch.cat([features, global_features], dim=-1)
         return self.head(features)
 
     def training_step(self, batch, batch_idx):
-        x, y, global_batch = batch
+        x, y, global_features = batch
         y = y.view(-1)
         if self.global_branch is not None:
-            global_batch = (global_batch - self.global_mean) / self.global_std
-        logits = self(x, global_values=global_batch).float()
+            global_features = (global_features - self.global_mean) / self.global_std
+        logits = self(x, global_features=global_features).float()
         loss = torch.nn.functional.cross_entropy(logits, y, label_smoothing=self.label_smoothing)
         self.log("train_loss", loss, on_step=False, on_epoch=True, batch_size=x.size(0))
         self.log("train_acc", (logits.argmax(1) == y).float().mean(), on_step=False, on_epoch=True,
@@ -127,11 +127,11 @@ class ConfigurableSpectralModel(pl.LightningModule):
         return loss
 
     def _eval_step(self, batch, prefix: str, recall):
-        x, y, global_batch = batch
+        x, y, global_features = batch
         y = y.view(-1)
         if self.global_branch is not None:
-            global_batch = (global_batch - self.global_mean) / self.global_std
-        logits = self(x, global_values=global_batch).float()
+            global_features = (global_features - self.global_mean) / self.global_std
+        logits = self(x, global_features=global_features).float()
         metrics = compute_metrics(logits, y, self.num_classes)
         recall.update(logits.argmax(1), y)
         for name, value in metrics.items():

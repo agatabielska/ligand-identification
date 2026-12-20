@@ -1,4 +1,4 @@
-"""First, parameter-free stage of ConfigurableSpectralModel: its output feeds SpectralNet.
+"""Parameter-free spherical-harmonic transform for the spectral encoder.
 
 Input:  a batch of B point clouds, (B, N, 4), each point (x, y, z, density)
 Output: spherical-harmonic coefficients, (B, K*C, (lmax+1)^2),
