@@ -168,7 +168,7 @@ def run_training(cfg: DictConfig):
             ModelCheckpoint(
                 dirpath=str(checkpoint_dir),
                 filename="final-epoch={epoch:02d}",
-                save_top_k=1,
+                save_top_k=0,
                 save_last=True,
             ),
         )

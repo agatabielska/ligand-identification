@@ -141,7 +141,6 @@ class SpectralNet(nn.Module):
 
         if self.triples:
             parts += self._bispec(ts)
-        parts = [p if p.dim() == 2 else p.unsqueeze(-1) for p in parts]
         return slog(torch.cat(parts, -1))
 
     def forward(self, c):

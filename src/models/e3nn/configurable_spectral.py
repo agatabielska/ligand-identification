@@ -57,8 +57,6 @@ class ConfigurableSpectralModel(pl.LightningModule):
         self.label_smoothing = label_smoothing
         self.warmup_frac = warmup_frac
         self.chunk_size = chunk_size
-        self.use_globals = use_globals
-        self.glob_dim = glob_dim
         self.register_buffer("global_mean", torch.zeros(NUM_GLOBAL_FEATURES))
         self.register_buffer("global_std", torch.ones(NUM_GLOBAL_FEATURES))
 
@@ -77,7 +75,7 @@ class ConfigurableSpectralModel(pl.LightningModule):
         )
 
         d_in = self.net.d_in
-        if self.use_globals:
+        if use_globals:
             self.global_branch = nn.Sequential(
                 nn.BatchNorm1d(NUM_GLOBAL_FEATURES),
                 nn.Linear(NUM_GLOBAL_FEATURES, glob_dim),
