@@ -15,7 +15,7 @@
 # ---- optimisation ---------------------------------------------------------
 model.learning_rate:
   type: float
-  low: 5.0e-4
+  low: 2.0e-4
   high: 3.0e-3
   log: true
 
@@ -28,33 +28,13 @@ model.weight_decay:
 model.warmup_frac:
   enabled: false
 
-# ---- regularisation / augmentation ---------------------------------------
+# ---- regularisation -------------------------------------------------------
 model.head_dropout:
   type: float
   low: 0.15
-  high: 0.45
+  high: 0.55
 
 model.feat_dropout:
-  type: float
-  low: 0.05
-  high: 0.35
-
-model.point_dropout:
-  type: float
-  low: 0.0
-  high: 0.2
-
-model.density_noise:
-  type: float
-  low: 0.0
-  high: 0.15
-
-model.glob_noise:
-  type: float
-  low: 0.0
-  high: 0.1
-
-model.clean_probability:
   type: float
   low: 0.05
   high: 0.35
@@ -81,7 +61,7 @@ model.n_channels:
 
 model.glob_dim:
   type: categorical
-  values: [32, 64, 128]
+  values: [32, 64, 128, 256]
 
 # Expensive / data-dependent: widen with care (memory and runtime grow quickly).
 model.n_shells:
@@ -92,11 +72,11 @@ model.n_shells:
 model.lmax:
   type: int
   low: 6
-  high: 9
+  high: 10
 
 model.bispec_lmax:
   type: int
-  low: 4
+  low: 2
   high: 6
   cap_by: model.lmax               # never exceeds the sampled lmax
 

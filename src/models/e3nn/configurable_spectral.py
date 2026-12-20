@@ -38,13 +38,9 @@ class ConfigurableSpectralModel(pl.LightningModule):
         mix_bn: bool,
         use_globals: bool,
         glob_dim: int,
-        glob_noise: float,
         widths: tuple[int, ...],
         head_dropout: float,
         feat_dropout: float,
-        point_dropout: float,
-        density_noise: float,
-        clean_probability: float,
         label_smoothing: float,
         warmup_frac: float,
         chunk_size: int,
@@ -58,10 +54,6 @@ class ConfigurableSpectralModel(pl.LightningModule):
         self.num_classes = num_classes
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
-        self.point_dropout = point_dropout
-        self.density_noise = density_noise
-        self.glob_noise = glob_noise
-        self.clean_probability = clean_probability
         self.label_smoothing = label_smoothing
         self.warmup_frac = warmup_frac
         self.chunk_size = chunk_size
@@ -135,29 +127,12 @@ class ConfigurableSpectralModel(pl.LightningModule):
                 features = torch.cat([features, globals_], dim=-1)
         return self.head(features)
 
-    def _augment(self, x: torch.Tensor) -> torch.Tensor:
-        """Mask densities for point dropout while retaining the fixed tensor shape."""
-        if self.point_dropout <= 0 and self.density_noise <= 0:
-            return x
-        original = x
-        if self.point_dropout > 0:
-            keep = (torch.rand_like(x[..., 3]) > self.point_dropout).to(x.dtype)
-            x = torch.cat([x[..., :3], (x[..., 3] * keep).unsqueeze(-1)], dim=-1)
-        if self.density_noise > 0:
-            rho = x[..., 3] * torch.exp(torch.randn_like(x[..., 3]) * self.density_noise)
-            x = torch.cat([x[..., :3], rho.unsqueeze(-1)], dim=-1)
-        clean = torch.rand(x.shape[0], device=x.device) < self.clean_probability
-        return torch.where(clean[:, None, None], original, x)
-
     def training_step(self, batch, batch_idx):
         x, y, global_batch = batch
         y = y.view(-1)
-        augmented = self._augment(x)
         if self.global_branch is not None:
             global_batch = (global_batch - self.global_mean) / self.global_std
-            if self.glob_noise > 0:
-                global_batch = global_batch + self.glob_noise * torch.randn_like(global_batch)
-        logits = self(augmented, global_values=global_batch).float()
+        logits = self(x, global_values=global_batch).float()
         loss = torch.nn.functional.cross_entropy(logits, y, label_smoothing=self.label_smoothing)
         self.log("train_loss", loss, on_step=False, on_epoch=True, batch_size=x.size(0))
         self.log("train_acc", (logits.argmax(1) == y).float().mean(), on_step=False, on_epoch=True,
