@@ -1,0 +1,21 @@
+type: spectral
+epochs: 31
+
+use_globals: true
+
+learning_rate: 0.00037626666522460467
+weight_decay: 0.019940703476916746
+warmup_frac: 0.05
+head_dropout: 0.4742658377454217
+feat_dropout: 0.26585144095950897
+label_smoothing: 0.014059357161904424
+widths: [1024, 512, 256]
+n_mix: 64
+n_channels: 3
+glob_dim: 256
+n_shells: 11
+lmax: 7
+bispec_lmax: 5
+r_max: 8.862778541937873
+gram: none
+chunk_size: 128

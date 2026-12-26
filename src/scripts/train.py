@@ -141,6 +141,15 @@ def _checkpoint_run_name(cfg: DictConfig) -> str:
     suffix = f"_{points}pts" if points != 2000 else ""
     return f"{cfg.model.type}_{DATASET_KEYS[match[1]]}{suffix}"
 
+def _select_spectral_config(cfg: DictConfig) -> None:
+    pts = int(cfg.data.max_points)
+    if cfg.model.type != "spectral" or pts == 2000:
+        return
+    name = Path(cfg.paths.data_dir).name
+    ds = next((v for k, v in DATASET_KEYS.items() if name.startswith(k)), None)
+    path = Path(__file__).resolve().parents[2] / f"configs/model/spectral_{ds}_{pts // 1000}k.yaml"
+    if ds and path.exists():
+        cfg.model = OmegaConf.load(path)
 
 def run_training(cfg: DictConfig):
     model_type = cfg.model.type
@@ -208,6 +217,7 @@ def run_training(cfg: DictConfig):
 def main(cfg: DictConfig):
     set_seed(cfg.random_seed)
     validate_data_dir(Path(cfg.paths.data_dir))
+    _select_spectral_config(cfg)
     run_training(cfg)
 
 

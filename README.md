@@ -54,20 +54,33 @@ For larger UP datasets, pass `--max-points N` during preprocessing and use the m
 
 ## Run training
 
-Run `uv run -m src.scripts.train` with a model preset from
-`configs/model/`; train+validation is enabled by default, or use
-`train.use_train_val=false` to retain a separate validation split.
+Train the default UP spectral model with 2k points:
 
-Run `bash src/scripts/run_all_trainings.sh` to train radial and spectral queues
-concurrently, then export predictions after both finish.
+```bash
+uv run -m src.scripts.train
+```
 
+## Spherical shell training with more points
+For UP data prepared with 4k or 10k points, run the training with following commands:
+
+```bash
+uv run -m src.scripts.train \
+  paths.data_dir=data/unthresholded_transform_probabilistic_4000pts \
+  data.max_points=4000
+
+uv run -m src.scripts.train \
+  paths.data_dir=data/unthresholded_transform_probabilistic_10000pts \
+  data.max_points=10000
+```
+
+For these UP datasets, `train.py` automatically selects
+`spectral_UP_4k.yaml` or `spectral_UP_10k.yaml`.
 
 
 ## Export predictions
 
 Export predictions from `checkpoints/` directories named like
-`radialCNN_TP` or `spectral_UP_10000pts`, each containing one
-`final-epoch=*.ckpt`:
+`radialCNN_TP` or `spectral_UP_10000pts`, each containing `last.ckpt`:
 
 ```bash
 uv run -m src.scripts.evaluate_checkpoints
@@ -78,14 +91,13 @@ after the checkpoint directory. It also writes `<checkpoint-name>.metrics.json`
 for aggregate accuracy, top-10 accuracy, mean true-class rank, macro recall, and
 multiclass Brier score.
 
-For example, to evaluate only the 4k, 10k, or 25k spectral UP checkpoints, keep
+For example, to evaluate only the 4k, 10k spectral UP checkpoints, keep
 one directory or a separate named directory for each run:
 
 ```text
 checkpoints/
-├── spectral_UP_4000pts/final-epoch=epoch=19.ckpt
-├── spectral_UP_10000pts/final-epoch=epoch=19.ckpt
-└── spectral_UP_25000pts/final-epoch=epoch=19.ckpt
+├── spectral_UP_4000pts/last.ckpt
+├── spectral_UP_10000pts/last.ckpt
 ```
 
 Then run:
