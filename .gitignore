@@ -3,6 +3,7 @@
 
 /data/*.npz
 /data/*.zip
+/data/*.pt
 /data/*.tar*
 /data/xray_holdout.csv
 /data/xray_train.csv
@@ -15,7 +16,7 @@
 /multirun/
 /wandb/
 /allocate*
-
+.cache/
 /slurm/logs/
 ensemble*.out
 log_*.txt

@@ -1,7 +1,7 @@
 """Export per-sample test predictions for named Lightning checkpoints.
 
 Run with ``uv run -m src.scripts.evaluate_checkpoints`` after compatible
-checkpoint directories contain one ``final-epoch=*.ckpt`` file.
+checkpoint directories contain ``last.ckpt`` or one ``final-epoch=*.ckpt``.
 """
 
 import argparse
@@ -16,14 +16,11 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from src.models.e3nn.configurable_spectral import ConfigurableSpectralModel
 from src.models.radialCNN.model import RadialShellCNN1d
-from src.pipeline.data_loader import (
-    get_dataset,
-    transform_e3nn,
-    transform_radialCNN,
-)
+from src.models.spectral.model import SphericalSpectralModel
+from src.pipeline.data_loader import get_dataset, transform_radialCNN
 from src.pipeline.global_statistics import complete_input_statistics
+from src.pipeline.precompute import transform_spectral
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,7 +36,7 @@ DATASETS = {
 }
 MODEL_CLASSES = {
     "radialCNN": RadialShellCNN1d,
-    "spectral": ConfigurableSpectralModel,
+    "spectral": SphericalSpectralModel,
 }
 CSV_COLUMNS = (
     "sample_identifier",
@@ -76,12 +73,15 @@ def checkpoint_jobs(checkpoints_dir: Path):
         checkpoint_name = f"{model_type}_{dataset_key}"
         if point_count != 2000:
             checkpoint_name += f"_{point_count}pts"
-        checkpoints = sorted(directory.glob("final-epoch=*.ckpt"))
+        checkpoints = sorted(directory.glob("last.ckpt"))
+        if not checkpoints:
+            checkpoints = sorted(directory.glob("final-epoch=*.ckpt"))
         if not checkpoints:
             continue
         if len(checkpoints) != 1:
             raise FileNotFoundError(
-                f"Expected exactly one final-epoch=*.ckpt in {directory}, found {len(checkpoints)}"
+                f"Expected one last.ckpt or one final-epoch=*.ckpt in {directory}, "
+                f"found {len(checkpoints)}"
             )
         if checkpoint_name in checkpoint_names:
             raise ValueError(f"Multiple checkpoint directories map to {checkpoint_name}")
@@ -119,7 +119,7 @@ def build_test_loader(cfg, data_dir: Path, model_type: str):
         transform = lambda npz: transform_radialCNN(npz, cfg.data.max_points)
         global_transform = None
     else:
-        transform = lambda npz: transform_e3nn(npz, cfg.data.max_points)
+        transform = lambda npz: transform_spectral(npz, cfg.data.max_points)
         global_transform = complete_input_statistics
 
     cfg.machine.cache_dataset = False
@@ -162,11 +162,12 @@ def export_predictions(
         x, y, *rest = batch
         x, y = x.to(device), y.to(device).reshape(-1)
         if model_type == "spectral":
-            global_values = rest[0].to(device)
+            global_features = rest[0].to(device)
             if model.global_branch is not None:
-                global_values = (global_values - model.global_mean) / model.global_std
-                global_values = global_values[:, model.global_columns]
-            logits = model(x, global_values=global_values).float()
+                global_features = (
+                    global_features - model.global_mean
+                ) / model.global_std
+            logits = model(x, global_features=global_features).float()
         else:
             logits = model(x).float()
 
@@ -202,6 +203,7 @@ def export_predictions(
         writer = csv.DictWriter(csv_file, fieldnames=CSV_COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
+
     return output_path
 
 
@@ -230,9 +232,12 @@ def evaluate_checkpoint(
     cfg.machine.cache_dataset = False
     cfg.machine.num_workers = 0
     loader, classes = build_test_loader(cfg, data_dir, model_type)
+    load_kwargs = {"map_location": device}
+    if model_type == "spectral":
+        load_kwargs["precomputed"] = False
     model = MODEL_CLASSES[model_type].load_from_checkpoint(
         checkpoint_path,
-        map_location=device,
+        **load_kwargs,
     )
     output_path = export_predictions(
         model,

@@ -16,7 +16,7 @@ NUM_GLOBAL_FEATURES = 9
 
 
 class SphericalSpectralModel(pl.LightningModule):
-    """Raw point-cloud Lightning model with spherical-spectral features."""
+    """Lightning model with spherical-spectral features (precomputed by default)."""
 
     def __init__(
         self,
@@ -39,6 +39,7 @@ class SphericalSpectralModel(pl.LightningModule):
         label_smoothing: float,
         warmup_frac: float,
         chunk_size: int,
+        precomputed: bool = True,
         **_,
     ):
         super().__init__()
@@ -52,6 +53,7 @@ class SphericalSpectralModel(pl.LightningModule):
         self.label_smoothing = label_smoothing
         self.warmup_frac = warmup_frac
         self.chunk_size = chunk_size
+        self.precomputed = precomputed
         self.register_buffer("global_mean", torch.zeros(NUM_GLOBAL_FEATURES))
         self.register_buffer("global_std", torch.ones(NUM_GLOBAL_FEATURES))
 
@@ -100,14 +102,18 @@ class SphericalSpectralModel(pl.LightningModule):
         global_features: torch.Tensor | None = None,
     ):
         with torch.autocast(device_type=x.device.type, enabled=False):
-            coefficients = sh_coefficients(
-                x.float(),
-                lmax=self.encoder.lmax,
-                n_shells=self.encoder.n_shells,
-                r_max=self.encoder.r_max,
-                n_channels=self.encoder.n_channels,
-                chunk=self.chunk_size,
-            )
+            if self.precomputed:
+                required_dim = (self.encoder.lmax + 1) ** 2
+                coefficients = x[:, :, :required_dim].float()
+            else:
+                coefficients = sh_coefficients(
+                    x.float(),
+                    lmax=self.encoder.lmax,
+                    n_shells=self.encoder.n_shells,
+                    r_max=self.encoder.r_max,
+                    n_channels=self.encoder.n_channels,
+                    chunk=self.chunk_size,
+                )
             features = self.encoder(coefficients)
             if self.global_branch is not None:
                 global_features = self.global_branch(global_features)

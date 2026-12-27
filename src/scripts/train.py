@@ -12,6 +12,7 @@ from torch.utils.data import ConcatDataset, DataLoader
 from src.models.radialCNN.model import RadialShellCNN1d
 from src.models.spectral.model import SphericalSpectralModel
 from src.pipeline.data_loader import build_data, validate_data_dir
+from src.pipeline.precompute import load_or_precompute_spectral
 from src.utils.set_seed import set_seed
 
 
@@ -55,7 +56,7 @@ class _MergedTensorLoader:
 
 
 def build_spectral_training(cfg: DictConfig):
-    train_loader, validation_loader, test_loader = build_data(cfg, "spectral")
+    train_loader, validation_loader, test_loader = load_or_precompute_spectral(cfg)
     if cfg.train.use_train_val:
         train_loader = _merge_loaders(train_loader, validation_loader)
         validation_loader = None
@@ -64,6 +65,7 @@ def build_spectral_training(cfg: DictConfig):
     model_cfg, train_cfg = cfg.model, cfg.train
     model = SphericalSpectralModel(
         num_classes=int(train_cfg.out_channels),
+        precomputed=True,
         **OmegaConf.to_container(model_cfg, resolve=True),
     )
 
@@ -131,25 +133,29 @@ def _configure_train_val_optimizers(model):
 
 def _checkpoint_run_name(cfg: DictConfig) -> str:
     name = Path(cfg.paths.data_dir).name
-    pattern = rf"({'|'.join(map(re.escape, DATASET_KEYS))})(?:_(\d+)pts)?"
+    pattern = rf"({'|'.join(map(re.escape, DATASET_KEYS))})(?:_(\d+)pts|_full)?"
     match = re.fullmatch(pattern, name)
     if not match:
         raise ValueError(f"Unsupported dataset directory: {name!r}; expected TP/TU/UP.")
+    if name.endswith("_full"):
+        return f"{cfg.model.type}_{DATASET_KEYS[match[1]]}_full"
     points = int(cfg.data.max_points)
     if int(match[2] or 2000) != points:
         raise ValueError(f"Dataset directory point count conflicts with data.max_points={points}.")
     suffix = f"_{points}pts" if points != 2000 else ""
     return f"{cfg.model.type}_{DATASET_KEYS[match[1]]}{suffix}"
 
+
 def _select_spectral_config(cfg: DictConfig) -> None:
-    pts = int(cfg.data.max_points)
-    if cfg.model.type != "spectral" or pts == 2000:
-        return
     name = Path(cfg.paths.data_dir).name
+    pts = int(cfg.data.max_points)
+    if cfg.model.type != "spectral" or name.endswith("_full") or pts == 2000:
+        return
     ds = next((v for k, v in DATASET_KEYS.items() if name.startswith(k)), None)
     path = Path(__file__).resolve().parents[2] / f"configs/model/spectral_{ds}_{pts // 1000}k.yaml"
     if ds and path.exists():
         cfg.model = OmegaConf.load(path)
+
 
 def run_training(cfg: DictConfig):
     model_type = cfg.model.type

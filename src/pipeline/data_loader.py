@@ -9,7 +9,6 @@ from omegaconf import DictConfig
 from torch.utils.data import DataLoader
 
 from src.pipeline.dataset import BlobDataset
-from src.pipeline.global_statistics import complete_input_statistics
 
 
 MAX_POINTS = 2000
@@ -24,17 +23,6 @@ def transform_radialCNN(npz, max_points: int = MAX_POINTS):
     points[: indices.shape[0], :3] = indices
     return torch.from_numpy(points.transpose(1, 0))
 
-
-def transform_e3nn(npz, max_points: int = MAX_POINTS):
-    """Prepare coordinate and density input with shape ``(max_points, 4)``."""
-    coords = npz["indices"].astype(np.float32)
-    if coords.shape[0] > max_points:
-        raise ValueError(f"e3nn input contains {coords.shape[0]} points; maximum is {max_points}.")
-    density = np.maximum(npz["values"].astype(np.float32), 0)
-    points = np.zeros((max_points, 4), dtype=np.float32)
-    points[: coords.shape[0], :3] = coords
-    points[: coords.shape[0], 3] = density
-    return torch.from_numpy(points)
 
 class GPULoader:
     """Keep a split on the selected device when memory permits."""
@@ -123,11 +111,8 @@ def build_data(cfg: DictConfig, model_type: str):
         case "radialCNN":
             transform = partial(transform_radialCNN, max_points=max_points)
             global_transform = None
-        case "spectral":
-            transform = partial(transform_e3nn, max_points=max_points)
-            global_transform = complete_input_statistics
         case _:
-            raise ValueError(f"Unknown model type: {model_type}")   
+            raise ValueError(f"Unknown model type: {model_type}")
     data_dir = Path(cfg.paths.data_dir)
     splits = ("train", "val", "test")
     classes = sorted(
