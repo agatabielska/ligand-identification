@@ -192,8 +192,11 @@ def preprocess(
     output_path: Path,
     transform_stack: str = "probabilistic",
     max_points: int = 2000,
+    full: bool = False,
 ) -> None:
-    if transform_stack == "uniform":
+    if full:
+        transforms = []
+    elif transform_stack == "uniform":
         transforms = [UniformSelectionTransform(max_blob_size=max_points, method="max")]
     elif transform_stack == "probabilistic":
         transforms = [ProbabilisticSelectionTransform(max_blob_size=max_points)]
@@ -259,6 +262,11 @@ if __name__ == "__main__":
         default=2000,
         help="Maximum number of points kept per blob.")
     parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Keep all non-zero points without subsampling.",
+    )
+    parser.add_argument(
         "--output-folder",
         type=str,
         required=True,
@@ -278,7 +286,10 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    output_folder = Path(args.output_folder + f"_transform_{args.transform_stack}_{args.max_points}pts")
+    if args.full:
+        output_folder = Path(args.output_folder + "_full")
+    else:
+        output_folder = Path(args.output_folder + f"_transform_{args.transform_stack}_{args.max_points}pts")
     output_folder.mkdir(parents=True, exist_ok=True)
     
     # Run get_frequent_groups.sh and filter_cryoem_classes.sh
@@ -330,6 +341,7 @@ if __name__ == "__main__":
                 output_folder / "train",
                 transform_stack=args.transform_stack,
                 max_points=args.max_points,
+                full=args.full,
             ))
         for sublist, sublabels in chunk(val_files, val_labels, args.chunk_size):
             futures.append(pool.submit(
@@ -337,6 +349,7 @@ if __name__ == "__main__":
                 output_folder / "val",
                 transform_stack=args.transform_stack,
                 max_points=args.max_points,
+                full=args.full,
             ))
         for sublist, sublabels in chunk(test_files, test_labels, args.chunk_size):
             futures.append(pool.submit(
@@ -344,6 +357,7 @@ if __name__ == "__main__":
                 output_folder / "test",
                 transform_stack=args.transform_stack,
                 max_points=args.max_points,
+                full=args.full,
             ))            
     for f in as_completed(futures):
         f.result()

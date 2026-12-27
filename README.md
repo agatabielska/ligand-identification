@@ -52,6 +52,15 @@ uv run -m src.scripts.preprocess \
 
 For larger UP datasets, pass `--max-points N` during preprocessing and use the matching generated data directory and `data.max_points=N` when training.
 
+To keep all non-zero points without subsampling, pass `--full` (saves to `<output-folder>_full`):
+
+```bash
+uv run -m src.scripts.preprocess \
+  --raw-data-dir NoThresholdBlobs \
+  --output-folder data/unthresholded_transform_probabilistic \
+  --full
+```
+
 ## Run training
 
 Train the default UP spectral model with 2k points:
