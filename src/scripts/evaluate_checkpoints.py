@@ -1,7 +1,7 @@
 """Export per-sample test predictions for named Lightning checkpoints.
 
 Run with ``uv run -m src.scripts.evaluate_checkpoints`` after compatible
-checkpoint directories contain ``last.ckpt`` or one ``final-epoch=*.ckpt``.
+checkpoint directories contain ``last.ckpt``.
 """
 
 import argparse
@@ -20,14 +20,14 @@ from src.models.radialCNN.model import RadialShellCNN1d
 from src.models.spectral.model import SphericalSpectralModel
 from src.pipeline.data_loader import get_dataset, transform_radialCNN
 from src.pipeline.global_statistics import complete_input_statistics
-from src.pipeline.precompute import transform_spectral
+from src.pipeline.precompute import _transform_spectral_full, transform_spectral
 
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = ROOT / "configs"
 CHECKPOINT_PATTERN = re.compile(
     r"^(?P<model>radialCNN|spectral)_(?P<data>TP|TU|UP)"
-    r"(?:_(?P<points>\d+)pts)?$"
+    r"(?:_(?P<points>\d+)pts|(?P<full>_full))?$"
 )
 DATASETS = {
     "TP": "thresholded_transform_probabilistic",
@@ -68,26 +68,22 @@ def checkpoint_jobs(checkpoints_dir: Path):
         match = CHECKPOINT_PATTERN.fullmatch(directory.name)
         if match is None:
             continue
-        point_count = int(match.groupdict().get("points") or 2000)
+        is_full = bool(match.group("full"))
+        point_count = None if is_full else int(match.groupdict().get("points") or 2000)
         model_type, dataset_key = match.group("model"), match.group("data")
         checkpoint_name = f"{model_type}_{dataset_key}"
-        if point_count != 2000:
+        if is_full:
+            checkpoint_name += "_full"
+        elif point_count != 2000:
             checkpoint_name += f"_{point_count}pts"
-        checkpoints = sorted(directory.glob("last.ckpt"))
-        if not checkpoints:
-            checkpoints = sorted(directory.glob("final-epoch=*.ckpt"))
-        if not checkpoints:
+        checkpoint_path = directory / "last.ckpt"
+        if not checkpoint_path.is_file():
             continue
-        if len(checkpoints) != 1:
-            raise FileNotFoundError(
-                f"Expected one last.ckpt or one final-epoch=*.ckpt in {directory}, "
-                f"found {len(checkpoints)}"
-            )
         if checkpoint_name in checkpoint_names:
             raise ValueError(f"Multiple checkpoint directories map to {checkpoint_name}")
         checkpoint_names.add(checkpoint_name)
         jobs.append(
-            (checkpoint_name, model_type, dataset_key, point_count, checkpoints[0])
+            (checkpoint_name, model_type, dataset_key, point_count, checkpoint_path)
         )
     if not jobs:
         raise FileNotFoundError(
@@ -115,9 +111,13 @@ def build_test_loader(cfg, data_dir: Path, model_type: str):
     )
     label_to_idx = {name: index for index, name in enumerate(classes)}
 
+    is_full = data_dir.name.endswith("_full")
     if model_type == "radialCNN":
         transform = lambda npz: transform_radialCNN(npz, cfg.data.max_points)
         global_transform = None
+    elif is_full:
+        transform = _transform_spectral_full
+        global_transform = complete_input_statistics
     else:
         transform = lambda npz: transform_spectral(npz, cfg.data.max_points)
         global_transform = complete_input_statistics
@@ -136,7 +136,7 @@ def build_test_loader(cfg, data_dir: Path, model_type: str):
     dataset.samples.sort(key=lambda sample: (sample[0].stem, sample[0].parent.name))
     loader = DataLoader(
         dataset,
-        batch_size=cfg.machine.batch_size,
+        batch_size=1 if is_full else cfg.machine.batch_size,
         shuffle=False,
         num_workers=0,
     )
@@ -211,19 +211,23 @@ def evaluate_checkpoint(
     checkpoint_name: str,
     model_type: str,
     dataset_key: str,
-    point_count: int,
+    point_count: int | None,
     checkpoint_path: Path,
     args: argparse.Namespace,
     device: torch.device,
 ) -> None:
-    data_dir = args.data_root / f"{DATASETS[dataset_key]}_{point_count}pts"
+    data_dir = (
+        args.data_root / f"{DATASETS[dataset_key]}_full"
+        if point_count is None
+        else args.data_root / f"{DATASETS[dataset_key]}_{point_count}pts"
+    )
     with hydra.initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
         cfg = hydra.compose(
             config_name="config",
             overrides=[
                 f"model={model_type}_{dataset_key}",
                 f"paths.data_dir={data_dir}",
-                f"data.max_points={point_count}",
+                f"data.max_points={point_count or 2000}",
                 "machine.cache_dataset=false",
                 "machine.num_workers=0",
                 "machine.use_gpu_loader=false",
