@@ -146,6 +146,15 @@ and mean true-class rank alongside class performance, confusions, and
 confidence. These metrics can favor different runs; lower mean rank is better.
 Use repeated `--csv <filename>` options to select inputs.
 
+Compare model prediction CSVs within each dataset (`UP`, `TP`, `TU`):
+
+```bash
+uv run python results/prediction_analysis/compare_checkpoint_models.py
+```
+
+Comparison reports and CSVs are saved under
+`results/prediction_analysis/results/model_comparisons/`.
+
 ## Visualization
 
 ```bash

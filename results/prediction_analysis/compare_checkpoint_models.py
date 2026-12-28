@@ -1,4 +1,4 @@
-"""Compare model prediction CSVs within each dataset and HPO objective."""
+"""Compare model prediction CSVs within each dataset."""
 
 import argparse
 import csv
@@ -20,13 +20,9 @@ REQUIRED_COLUMNS = {
     "model_certainty",
     "true_class_rank",
 }
-BASE_NAME = re.compile(
-    r"^final-hpo-(?P<model>minkloc|radialCNN|spectral)-"
-    r"(?P<dataset>UP|TP|TU)(?:-(?P<objective>min_val_loss))?\.csv$"
-)
-POINT_COUNT_NAME = re.compile(
-    r"^final-hpo_2000-spectral-UP_(?P<points>\d+k)"
-    r"(?:-(?P<objective>min_val_loss))?\.csv$"
+CHECKPOINT_NAME = re.compile(
+    r"^(?P<model>minkloc|MinkLoc|radialCNN|spectral)_(?P<dataset>UP|TP|TU)"
+    r"(?:_(?P<points>\d+)pts|(?P<full>_full))?\.csv$"
 )
 MINIMUM_CLASS_SUPPORT = 5
 
@@ -38,28 +34,22 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def describe_prediction_file(path: Path) -> tuple[str, str, str] | None:
-    match = BASE_NAME.fullmatch(path.name)
-    if match:
-        model = match.group("model")
-        if model == "spectral":
+def describe_prediction_file(path: Path) -> tuple[str, str] | None:
+    match = CHECKPOINT_NAME.fullmatch(path.name)
+    if match is None:
+        return None
+    model = match.group("model")
+    if model.lower() == "minkloc":
+        model = "MinkLoc"
+    elif model == "spectral":
+        if match.group("full"):
+            model = "spectral-full"
+        elif match.group("points"):
+            pts = int(match.group("points"))
+            model = f"spectral-{pts // 1000}k" if pts % 1000 == 0 else f"spectral-{pts}pts"
+        else:
             model = "spectral-2k"
-        elif model == "minkloc":
-            model = "MinkLoc"
-        return (
-            match.group("dataset"),
-            "min_val_loss" if match.group("objective") else "val_acc",
-            model,
-        )
-
-    match = POINT_COUNT_NAME.fullmatch(path.name)
-    if match:
-        return (
-            "UP",
-            "min_val_loss" if match.group("objective") else "val_acc",
-            f"spectral-{match.group('points')}",
-        )
-    return None
+    return match.group("dataset"), model
 
 
 def load_predictions(path: Path) -> dict[str, dict]:
@@ -111,7 +101,6 @@ def write_csv(path: Path, fields: list[str], rows: list[dict]) -> None:
 
 def check_same_test_set(
     dataset: str,
-    objective: str,
     predictions_by_model: dict[str, dict[str, dict]],
 ) -> list[str]:
     models = sorted(predictions_by_model)
@@ -124,7 +113,7 @@ def check_same_test_set(
             missing = len(reference_ids - set(predictions))
             extra = len(set(predictions) - reference_ids)
             raise ValueError(
-                f"{dataset}/{objective}: {model} does not match {reference_model}'s "
+                f"{dataset}: {model} does not match {reference_model}'s "
                 f"test samples (missing={missing}, extra={extra})"
             )
         different_labels = [
@@ -134,7 +123,7 @@ def check_same_test_set(
         ]
         if different_labels:
             raise ValueError(
-                f"{dataset}/{objective}: true labels differ between "
+                f"{dataset}: true labels differ between "
                 f"{reference_model} and {model} (example {different_labels[0]!r})"
             )
     return sorted(reference_ids)
@@ -211,17 +200,16 @@ def calculate_metrics(
 
 def compare_group(
     dataset: str,
-    objective: str,
     paths_by_model: dict[str, Path],
     output_dir: Path,
 ) -> None:
     if len(paths_by_model) < 2:
-        print(f"Skipping {dataset}/{objective}: fewer than two models found")
+        print(f"Skipping {dataset}: fewer than two models found")
         return
     predictions_by_model = {
         model: load_predictions(path) for model, path in paths_by_model.items()
     }
-    sample_ids = check_same_test_set(dataset, objective, predictions_by_model)
+    sample_ids = check_same_test_set(dataset, predictions_by_model)
 
     metrics_by_model = {}
     classes_by_model = {}
@@ -328,7 +316,7 @@ def compare_group(
     )
 
     report = [
-        f"# {dataset} model comparison ({objective})",
+        f"# {dataset} model comparison",
         "",
         f"Compared {len(metric_rows)} model runs on the same {len(sample_ids):,} "
         "test samples. Accuracy is top-1 accuracy; lower mean true-class rank is better.",
@@ -453,7 +441,7 @@ def compare_group(
         ]
     )
     (output_dir / "report.md").write_text("\n".join(report) + "\n", encoding="utf-8")
-    print(f"{dataset}/{objective}: compared {len(metric_rows)} models -> {output_dir}")
+    print(f"{dataset}: compared {len(metric_rows)} models -> {output_dir}")
 
 
 def main() -> None:
@@ -465,25 +453,18 @@ def main() -> None:
         description = describe_prediction_file(path)
         if description is None:
             continue
-        dataset, objective, model = description
-        key = (dataset, objective)
-        if model in groups[key]:
-            raise ValueError(f"Duplicate {dataset}/{objective} prediction for {model}")
-        groups[key][model] = path
+        dataset, model = description
+        if model in groups[dataset]:
+            raise ValueError(f"Duplicate {dataset} prediction for {model}")
+        groups[dataset][model] = path
 
     if not groups:
         raise FileNotFoundError(f"No supported prediction CSVs found in {input_dir}")
 
     for dataset in ("UP", "TP", "TU"):
-        for objective in ("val_acc", "min_val_loss"):
-            paths = groups.get((dataset, objective))
-            if paths:
-                compare_group(
-                    dataset,
-                    objective,
-                    paths,
-                    output_dir / dataset / objective,
-                )
+        paths = groups.get(dataset)
+        if paths:
+            compare_group(dataset, paths, output_dir / dataset)
 
 
 if __name__ == "__main__":

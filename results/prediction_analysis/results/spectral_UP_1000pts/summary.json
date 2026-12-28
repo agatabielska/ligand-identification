@@ -1,0 +1,23 @@
+{
+  "prediction_file": "spectral_UP_1000pts.csv",
+  "sample_count": 12448,
+  "class_count": 79,
+  "correct_count": 9807,
+  "incorrect_count": 2641,
+  "accuracy": 0.7878374035989717,
+  "macro_precision": 0.6371731482321316,
+  "macro_recall": 0.570296681404525,
+  "macro_f1": 0.5774405585634104,
+  "mean_confidence": 0.8275505709390043,
+  "mean_confidence_when_correct": 0.8954828710786135,
+  "mean_confidence_when_wrong": 0.5752930671642423,
+  "expected_calibration_error_10_bins": 0.03971316734003257,
+  "mean_true_class_rank": 1.662435732647815,
+  "median_true_class_rank": 1.0,
+  "true_class_rank_at_most_1": 0.7878374035989717,
+  "true_class_rank_at_most_3": 0.9350096401028277,
+  "true_class_rank_at_most_5": 0.9666613110539846,
+  "true_class_rank_at_most_10": 0.9888335475578406,
+  "most_common_predicted_class": "NAG",
+  "most_common_true_class": "NAG"
+}
