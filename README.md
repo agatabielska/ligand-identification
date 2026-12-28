@@ -85,6 +85,14 @@ uv run -m src.scripts.train \
 For these UP datasets, `train.py` automatically selects
 `spectral_UP_4k.yaml` or `spectral_UP_10k.yaml`.
 
+For UP data prepared with `--full`, specify the model config explicitly:
+
+```bash
+uv run -m src.scripts.train \
+  model=spectral_UP_10k \
+  paths.data_dir=data/unthresholded_transform_probabilistic_full
+```
+
 
 ## Export predictions
 
