@@ -37,7 +37,7 @@ class SpectralEncoder(nn.Module):
         gram: str,
     ):
         super().__init__()
-        assert gram in ("none", "density")
+        assert gram in ("none", "intensity")
         if n_mix <= 0:
             raise ValueError("n_mix must be > 0")
         self.n_shells = n_shells
@@ -77,7 +77,7 @@ class SpectralEncoder(nn.Module):
 
         L = lmax + 1
         n_tri = self.shell_pair_indices.shape[1]
-        d_gram = L * n_tri if gram == "density" else 0
+        d_gram = L * n_tri if self.gram == "intensity" else 0
         d_pow = L * self.n_mix
         d_bis = len(self.triples) * self.n_mix
         self.out_dim = d_gram + d_pow + d_bis

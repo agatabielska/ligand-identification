@@ -90,4 +90,4 @@ model.r_max:
 
 model.gram:
   type: categorical
-  values: [none, density]
+  values: [none, intensity]

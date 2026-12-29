@@ -1,6 +1,6 @@
 """Parameter-free spherical-harmonic transform for the spectral encoder.
 
-Input:  a batch of B point clouds, (B, N, 4), each point (x, y, z, density)
+Input:  a batch of B point clouds, (B, N, 4), each point (x, y, z, intensity)
 Output: spherical-harmonic coefficients, (B, K*C, (lmax+1)^2),
         for K radial shells and C channels
 """
@@ -19,20 +19,20 @@ def sh_coefficients(x, lmax, n_shells, r_max, n_channels, chunk):
 
 
 def _extract_sh_features(x, lmax, centers, width, n_channels):
-    """Compute spherical-harmonic coefficients relative to the density-weighted centre.
+    """Compute spherical-harmonic coefficients relative to the intensity-weighted centre.
 
     Returns:
         One table per cloud (shell-channel rows, harmonic columns),
         shape (B, K*C, (lmax+1)^2).
     """
-    coords, density = x[..., :3], x[..., 3]
-    density = density.clamp_min(0)
-    valid = (density > 0).to(density.dtype)
-    channels = torch.stack([density, valid, density * density], dim=-1)[..., :n_channels]
+    coords, intensity = x[..., :3], x[..., 3]
+    intensity = intensity.clamp_min(0)
+    valid = (intensity > 0).to(intensity.dtype)
+    channels = torch.stack([intensity, valid, intensity * intensity], dim=-1)[..., :n_channels]
     channels = channels / channels.sum(1, keepdim=True).clamp(min=1e-8)
 
-    density_weighted_centre = (coords * channels[..., :1]).sum(1, keepdim=True)
-    relative_coords = coords - density_weighted_centre
+    intensity_weighted_centre = (coords * channels[..., :1]).sum(1, keepdim=True)
+    relative_coords = coords - intensity_weighted_centre
     radius = relative_coords.norm(dim=-1)
 
     harmonics = spherical_harmonics(

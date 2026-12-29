@@ -1,8 +1,8 @@
 # Spherical spectral model
 
-The spherical spectral model classifies ligand density blobs using
+The spherical spectral model classifies ligand intensity blobs using
 rotation-invariant features computed from their point coordinates and
-densities.
+intensities.
 
 ## Pipeline
 
@@ -13,11 +13,11 @@ sparse .npz blob
       |                              |
       v                              v
 complete-input scalar stats     normalize coordinates
-(computed before point limit)   clip densities and pad to max_points
+(computed before point limit)   clip intensities and pad to max_points
       |                              |
       v                              v
-standardize with training       density / occupancy /
-loader mean and std              squared-density channels
+standardize with training       intensity / occupancy /
+loader mean and std              squared-intensity channels
       |                              |
       v                              v
 optional scalar branch          radial Gaussian shells
@@ -30,7 +30,7 @@ optional scalar branch          radial Gaussian shells
                                      |
                                      v
                          power spectrum + bispectrum
-                         (+ density Gram if configured)
+                         (+ intensity Gram if configured)
                                      |
                  +-------------------+
                  |
@@ -44,19 +44,19 @@ optional scalar branch          radial Gaussian shells
              ligand class
 ```
 
-Each `.npz` sample provides point coordinates (`indices`) and density values
+Each `.npz` sample provides point coordinates (`indices`) and intensity values
 (`values`). With the default `data.max_points: 2000`, the data loader:
 
 1. normalizes coordinates to be centered at the origin and fit within a unit
    sphere;
-2. clips negative densities to zero;
-3. pads samples with zero-density points to 2,000 rows, rejecting samples
+2. clips negative intensities to zero;
+3. pads samples with zero-intensity points to 2,000 rows, rejecting samples
    larger than the configured maximum.
 
 The model then computes spherical-harmonic coefficients in radial Gaussian
 shells, mixes them with E3NN layers, and forms power-spectrum and bispectrum
-features. When `gram: density` is selected, shell-pair Gram features from the
-density channel are included. Optional global scalar features are appended
+features. When `gram: intensity` is selected, shell-pair Gram features from the
+intensity channel are included. Optional global scalar features are appended
 before the classifier.
 
 ## Package files
@@ -100,7 +100,7 @@ source of truth.
 ## Global scalar features
 
 The scalar branch uses nine rotation-invariant statistics from the complete
-input blob: point count, density totals, radius statistics, covariance
+input blob: point count, intensity totals, radius statistics, covariance
 eigenvalues, and effective point count. These statistics are computed before
 the point-cloud transform and point limit. During training, their mean and
 standard deviation are fitted from the training loader and reused for

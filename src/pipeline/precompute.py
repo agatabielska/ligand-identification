@@ -16,22 +16,22 @@ from src.pipeline.global_statistics import complete_input_statistics
 
 
 def transform_spectral(npz, max_points: int = 2000):
-    """Prepare padded coordinate and density input with shape ``(max_points, 4)``."""
+    """Prepare padded coordinate and intensity input with shape ``(max_points, 4)``."""
     coords = npz["indices"].astype(np.float32)
     if coords.shape[0] > max_points:
         raise ValueError(f"Spectral input contains {coords.shape[0]} points; maximum is {max_points}.")
-    density = np.maximum(npz["values"].astype(np.float32), 0.0)
+    intensity = np.maximum(npz["values"].astype(np.float32), 0.0)
     points = np.zeros((max_points, 4), dtype=np.float32)
     points[: coords.shape[0], :3] = coords
-    points[: coords.shape[0], 3] = density
+    points[: coords.shape[0], 3] = intensity
     return torch.from_numpy(points)
 
 
 def _transform_spectral_full(npz):
-    """Prepare unpadded coordinate and density input with shape ``(N, 4)`` for --full datasets."""
+    """Prepare unpadded coordinate and intensity input with shape ``(N, 4)`` for --full datasets."""
     coords = npz["indices"].astype(np.float32)
-    density = np.maximum(npz["values"].astype(np.float32), 0.0)
-    points = np.concatenate([coords, density[:, None]], axis=1)
+    intensity = np.maximum(npz["values"].astype(np.float32), 0.0)
+    points = np.concatenate([coords, intensity[:, None]], axis=1)
     return torch.from_numpy(points)
 
 
