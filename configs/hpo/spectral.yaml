@@ -84,10 +84,3 @@ model.r_max:
   type: float
   low: 4.5
   high: 9.0
-
-# ---- discrete model switches ---------------------------------------------
-# Add whatever other options your model supports to `values`.
-
-model.gram:
-  type: categorical
-  values: [none, intensity]

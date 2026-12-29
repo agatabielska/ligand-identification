@@ -29,7 +29,6 @@ class SphericalSpectralModel(pl.LightningModule):
         r_max: float,
         n_channels: int,
         n_mix: int,
-        gram: str,
         bispec_lmax: int,
         use_globals: bool,
         glob_dim: int,
@@ -64,7 +63,6 @@ class SphericalSpectralModel(pl.LightningModule):
             n_channels=n_channels,
             n_mix=n_mix,
             bispec_lmax=bispec_lmax,
-            gram=gram,
         )
 
         d_in = self.encoder.out_dim

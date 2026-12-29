@@ -17,5 +17,4 @@ n_shells: 12
 lmax: 8
 bispec_lmax: 5
 r_max: 8.833273113774997
-gram: none
 chunk_size: 128

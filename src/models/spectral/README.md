@@ -30,7 +30,6 @@ optional scalar branch          radial Gaussian shells
                                      |
                                      v
                          power spectrum + bispectrum
-                         (+ intensity Gram if configured)
                                      |
                  +-------------------+
                  |
@@ -55,9 +54,7 @@ Each `.npz` sample provides point coordinates (`indices`) and intensity values
 
 The model then computes spherical-harmonic coefficients in radial Gaussian
 shells, mixes them with E3NN layers, and forms power-spectrum and bispectrum
-features. When `gram: intensity` is selected, shell-pair Gram features from the
-intensity channel are included. Optional global scalar features are appended
-before the classifier.
+features. Optional global scalar features are appended before the classifier.
 
 ## Package files
 
@@ -87,7 +84,6 @@ The default preset is
 | Input channels (`n_channels`) | 3 |
 | Mixed channels (`n_mix`) | 64 |
 | Bispectrum degree (`bispec_lmax`) | 5 |
-| Gram features (`gram`) | `none` |
 | Global scalar branch | enabled, dimension 256 |
 | Classifier widths | `[1024, 512, 256]` |
 

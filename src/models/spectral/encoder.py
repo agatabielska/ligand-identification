@@ -34,10 +34,8 @@ class SpectralEncoder(nn.Module):
         n_channels: int,
         n_mix: int,
         bispec_lmax: int,
-        gram: str,
     ):
         super().__init__()
-        assert gram in ("none", "intensity")
         if n_mix <= 0:
             raise ValueError("n_mix must be > 0")
         self.n_shells = n_shells
@@ -46,7 +44,6 @@ class SpectralEncoder(nn.Module):
         self.r_max = r_max
         self.bispec_lmax = min(bispec_lmax, lmax)
         self.n_mix = n_mix
-        self.gram = gram
 
         irreps_in = build_degree_irreps(n_shells * n_channels, 0, lmax)
         self.in_bn = BatchNorm(irreps_in)
@@ -71,39 +68,10 @@ class SpectralEncoder(nn.Module):
         self.register_buffer("triple_l1", t[:, 0].clone())
         self.register_buffer("triple_l2", t[:, 1].clone())
         self.register_buffer("triple_l3", t[:, 2].clone())
-        self.register_buffer(
-            "shell_pair_indices", torch.triu_indices(n_shells, n_shells)
-        )
-
         L = lmax + 1
-        n_tri = self.shell_pair_indices.shape[1]
-        d_gram = L * n_tri if self.gram == "intensity" else 0
         d_pow = L * self.n_mix
         d_bis = len(self.triples) * self.n_mix
-        self.out_dim = d_gram + d_pow + d_bis
-
-    # ---------------------------------------------------------------- features
-    def gram_features(self, c):
-        if self.gram == "none":
-            return []
-
-        B = c.shape[0]
-        c = c.reshape(B, self.n_shells, self.n_channels, -1)
-
-        parts = []
-        for l in range(self.lmax + 1):
-            cl = c[..., l * l:(l + 1) ** 2]  # (B, K, C, 2l+1)
-            x = cl[:, :, 0]
-            g = x @ x.transpose(1, 2)
-            parts.append(
-                g[
-                    :,
-                    self.shell_pair_indices[0],
-                    self.shell_pair_indices[1],
-                ]
-            )
-
-        return [torch.cat(parts, -1)]
+        self.out_dim = d_pow + d_bis
 
     def _compute_bispectrum(self, degree_features):
         B, D = degree_features[0].shape[0], 2 * self.bispec_lmax + 1
@@ -124,10 +92,10 @@ class SpectralEncoder(nn.Module):
     def features(self, c):
         """c: (B, K*C, (lmax+1)^2) -> (B, out_dim) invariant features (signed-log).
 
-        Column order: [gram | power spectrum | bispectrum (triple-major, channel-minor)].
+        Column order: [power spectrum | bispectrum (triple-major, channel-minor)].
         """
         B = c.shape[0]
-        parts = self.gram_features(c)
+        parts = []
 
         h = torch.cat([c[..., l * l:(l + 1) ** 2].reshape(B, -1) for l in range(self.lmax + 1)], -1)
         h = self.mix_bn(self.mix(self.in_bn(h)))
