@@ -18,6 +18,8 @@ from utils.sampling_strategies import (
     RandomSelectionTransform,
     UniformSelectionTransform,
     ProbabilisticSelectionTransform,
+    SurfaceSelectionTransform,
+    ClusteringSelectionTransform,
     SpatialNormalization,
     SpatialNormalization2,
     SpatialNormalization3,
@@ -37,6 +39,8 @@ TRANSFORM_CLASSES = {
     "RandomSelectionTransform": RandomSelectionTransform,
     "UniformSelectionTransform": UniformSelectionTransform,
     "ProbabilisticSelectionTransform": ProbabilisticSelectionTransform,
+    "SurfaceSelectionTransform": SurfaceSelectionTransform,
+    "ClusteringSelectionTransform": ClusteringSelectionTransform,
     "SpatialNormalization": SpatialNormalization,
     "SpatialNormalization2": SpatialNormalization2,
     "SpatialNormalization3": SpatialNormalization3,
@@ -130,6 +134,7 @@ def plot_html(
     max_points: int = 50000,
     colormap: str = "ice",
     density_alpha: bool = True,
+    density_gamma: float = 0.30,
     alpha_boost: float = 0.0,
     theme: str = "light",
     point_size: float = 4.5,
@@ -150,10 +155,13 @@ def plot_html(
     raw = data[tuple(idx_zyx.T)].astype(np.float32) if len(idx_zyx) else np.empty(0, dtype=np.float32)
     if len(raw):
         vmin, vmax = float(raw.min()), float(raw.max())
-        # Normalize relative to [0, vmax] (not [vmin, vmax]) when floor==0 so tiny values near 0 stay near 0 alpha
         denom = vmax if (floor == 0.0 and vmax > 0.0) else (vmax - vmin + 1e-9)
         base = 0.0 if (floor == 0.0 and vmax > 0.0) else vmin
-        values_norm = np.clip((raw - base) / (denom + 1e-9), 0.0, 1.0).astype(np.float32)
+        linear_norm = np.clip((raw - base) / (denom + 1e-9), 0.0, 1.0)
+        if density_alpha and density_gamma != 1.0:
+            values_norm = np.power(linear_norm, density_gamma).astype(np.float32)
+        else:
+            values_norm = linear_norm.astype(np.float32)
         coords_xyz = idx_zyx[:, [2, 1, 0]].astype(np.float32) * np.float32(VOXEL_SIZE_ANGSTROM)
     else:
         vmin, vmax = 0.0, 0.0
@@ -257,7 +265,7 @@ pg_colormap = CMAP_MAP[
     st.sidebar.selectbox(
         "Density colormap",
         list(CMAP_MAP.keys()),
-        index=0,
+        index=1,
         key="pg_colormap",
         help="Same density colormaps as the main Ligand & 5-Cloud Viewer.",
     )
@@ -276,6 +284,15 @@ pg_alpha_boost = st.sidebar.slider(
     0.01,
     key="pg_alpha_boost",
     help="Adds +x directly to the alpha channel of every point (clamped to 1.0). Default 0.0 keeps faint noise subtle; try +0.02 to +0.15 to reveal background noise.",
+)
+pg_density_gamma = st.sidebar.slider(
+    "Density curve (gamma)",
+    0.15,
+    2.0,
+    0.35,
+    0.05,
+    key="pg_density_gamma",
+    help="< 1.0 lifts high-intensity cores toward full opacity; > 1.0 suppresses mid/low values further.",
 )
 pg_point_size = st.sidebar.slider("Point size", 1.5, 10.0, 4.5, 0.5, key="pg_point_size")
 pg_cap_map = {"20,000 pts": 20000, "50,000 pts (Recommended)": 50000, "100,000 pts": 100000, "All points": 0}
@@ -386,7 +403,7 @@ if uploaded_file is not None:
                     floor = floor.slider("Display floor (% of max)", 0.0, 50.0, 0.0, 1.0, key=f"floor_{i}",
                                          help="Hides voxels below this share of the blob's max. Display only: the blob "
                                               "and any transform stack are untouched.") / 100.0
-                    alpha = alpha.slider("Opacity", 0.05, 1.0, 0.65, 0.05, key=f"alpha_{i}")
+                    alpha = alpha.slider("Opacity", 0.05, 1.0, 0.85, 0.05, key=f"alpha_{i}")
 
                     # ids stripped so identical stacks share a cache entry (same samples), as before
                     sampled_data, notes, stack_sampled = apply_stack_cached(
@@ -411,6 +428,7 @@ if uploaded_file is not None:
                             max_points=pg_max_points,
                             colormap=pg_colormap,
                             density_alpha=pg_density_alpha,
+                            density_gamma=pg_density_gamma,
                             alpha_boost=pg_alpha_boost,
                             theme=pg_theme,
                             point_size=pg_point_size,

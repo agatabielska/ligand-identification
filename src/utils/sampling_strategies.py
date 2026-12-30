@@ -5,6 +5,8 @@ from abc import ABC, abstractmethod
 import numpy as np
 import itertools
 import math
+from scipy.ndimage import binary_erosion
+from sklearn.cluster import MiniBatchKMeans
 
 
 class Transform(ABC):
@@ -20,6 +22,120 @@ class Transform(ABC):
         """
         pass
 
+class SurfaceSelectionTransform(Transform):
+    """
+    Keeps only surface (boundary) voxels of the non-zero region using binary erosion.
+    A voxel is on the surface if it is non-zero and at least one neighbor in the
+    6-connected (or 26-connected) neighborhood is zero.
+    If more than max_blob_size surface voxels remain, they are randomly subsampled.
+    """
+
+    def __init__(
+        self,
+        max_blob_size: int = 2000,
+        connectivity: int = 6,
+    ):
+        if connectivity not in (6, 26):
+            raise ValueError("connectivity must be 6 or 26.")
+        self.max_blob_size = max_blob_size
+        self.connectivity = connectivity
+
+    def _structure(self) -> np.ndarray:
+        if self.connectivity == 26:
+            return np.ones((3, 3, 3), dtype=bool)
+        # 6-connected face neighbors
+        struct = np.zeros((3, 3, 3), dtype=bool)
+        struct[1, 1, 1] = True
+        struct[0, 1, 1] = struct[2, 1, 1] = True
+        struct[1, 0, 1] = struct[1, 2, 1] = True
+        struct[1, 1, 0] = struct[1, 1, 2] = True
+        return struct
+
+    def preprocess(self, blob: np.ndarray) -> np.ndarray:
+        mask = blob > 0
+        if not np.any(mask):
+            return np.zeros_like(blob)
+
+        eroded = binary_erosion(mask, structure=self._structure())
+        surface_mask = mask & (~eroded)
+        surface_coords = np.argwhere(surface_mask)
+
+        if self.max_blob_size is not None and len(surface_coords) > self.max_blob_size:
+            chosen = np.random.choice(
+                len(surface_coords), size=self.max_blob_size, replace=False
+            )
+            surface_coords = surface_coords[chosen]
+
+        out = np.zeros_like(blob)
+        out[
+            surface_coords[:, 0],
+            surface_coords[:, 1],
+            surface_coords[:, 2],
+        ] = blob[
+            surface_coords[:, 0],
+            surface_coords[:, 1],
+            surface_coords[:, 2],
+        ]
+        return out
+
+
+class ClusteringSelectionTransform(Transform):
+    """
+    Reduces the number of non-zero voxels by clustering their 3D coordinates into
+    max_blob_size clusters and aggregating each cluster to a single voxel.
+    """
+
+    def __init__(
+        self,
+        max_blob_size: int = 2000,
+        method: str = "mean",
+        random_state: int = 42,
+    ):
+        if method not in ("mean", "max", "sum"):
+            raise ValueError("Invalid method. Choose from: ['mean', 'max', 'sum']")
+        self.max_blob_size = max_blob_size
+        self.method = method
+        self.random_state = random_state
+
+    def preprocess(self, blob: np.ndarray) -> np.ndarray:
+        coords = np.argwhere(blob > 0)
+        n_nonzero = len(coords)
+        if n_nonzero <= self.max_blob_size:
+            return blob
+
+        values = blob[coords[:, 0], coords[:, 1], coords[:, 2]]
+        kmeans = MiniBatchKMeans(
+            n_clusters=self.max_blob_size,
+            random_state=self.random_state,
+            batch_size=min(1024, n_nonzero),
+            n_init=3,
+        )
+        labels = kmeans.fit_predict(coords)
+        centers = np.rint(kmeans.cluster_centers_).astype(int)
+
+        # Clip rounded centroids to valid grid bounds
+        for axis in range(3):
+            centers[:, axis] = np.clip(centers[:, axis], 0, blob.shape[axis] - 1)
+
+        out = np.zeros_like(blob)
+        for cluster_id in range(self.max_blob_size):
+            member_mask = labels == cluster_id
+            if not np.any(member_mask):
+                continue
+            cluster_vals = values[member_mask]
+            cx, cy, cz = centers[cluster_id]
+            if self.method == "max":
+                val = float(cluster_vals.max())
+            elif self.method == "sum":
+                val = float(cluster_vals.sum())
+            else:
+                val = float(cluster_vals.mean())
+
+            # If two centroids round to the same voxel, keep the larger value
+            if val > out[cx, cy, cz]:
+                out[cx, cy, cz] = val
+
+        return out
 
 class RandomSelectionTransform(Transform):
     """
